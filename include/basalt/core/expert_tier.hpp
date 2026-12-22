@@ -255,8 +255,10 @@ public:
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
-    /// when all of them would not free that much (or without partial_lend). reclaim() maps them again (refilled with restore).
-    bool lend(uint64_t bytes);
+    /// when all of them would not free that much (or without partial_lend), unless `allow_partial`: then it gives up
+    /// every slot it can and returns true when it freed any room (the prompt path keeps its staging in what it gets).
+    /// reclaim() maps them again (refilled with restore).
+    bool lend(uint64_t bytes, bool allow_partial = false);
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
     bool replan(int64_t mib, std::string& err);

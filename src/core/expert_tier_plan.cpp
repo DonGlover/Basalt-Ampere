@@ -462,7 +462,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
         basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
 }
 
-bool ExpertTier::lend(uint64_t bytes) {
+bool ExpertTier::lend(uint64_t bytes, bool allow_partial) {
     if (!partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
@@ -474,8 +474,14 @@ bool ExpertTier::lend(uint64_t bytes) {
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
         const int64_t more = (int64_t) (miss - beside), seg = cache_.segment_bytes();
-        if (more >= mapped || seg <= 0) return false;
-        keep_b = (mapped - more) / seg * seg;
+        if (seg <= 0) return false;
+        if (more >= mapped) {
+            if (!allow_partial) return false;
+            if (mapped <= 0) return false;
+            keep_b = 0;
+        } else {
+            keep_b = (mapped - more) / seg * seg;
+        }
     }
     std::vector<int64_t> keep((size_t) n_layers_);
     const int64_t kept_slots = cache_.slots_within(keep_b);
