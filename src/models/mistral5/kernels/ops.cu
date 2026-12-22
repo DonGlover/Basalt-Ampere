@@ -566,7 +566,7 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
 // record and the block's v values to a ring of kScanStages rows in shared memory with bulk copies and an mbarrier a row, the
 // consumers' arrivals on a second one freeing the slot; the consumers' per-row reads are shared-memory ones and their 8
 // lanes' dots are summed in 3 shuffle steps.
-// Below sm_90 (no bulk copies) the four warps feed the ring themselves: a thread copies its one or two 16-byte pieces of the
+// Below sm_90 (no bulk copies) the four warps feed the ring themselves: a thread copies its 16-byte pieces (at most two) of the
 // row kScanStages - 1 ahead with cp.async, and one barrier a row covers the row's arrival and the freed slot's last readers.
 #if BASALT_CUDA_CC >= 90
 constexpr int kScanStages = 8, kScanFeedWarps = 1;
@@ -663,7 +663,7 @@ __global__ void __launch_bounds__((kScanBlkWarps + kScanFeedWarps) * 32) gdp_sca
     const auto feed = [&](int r) {
         if (r < rows) {
             float* dst = stage + (size_t) (r % kScanStages) * RS + 4 * threadIdx.x;
-            copy16(dst, src[0] + r * step[0]);
+            if (kPieces >= kThreads || threadIdx.x < kPieces) copy16(dst, src[0] + r * step[0]);
             if (threadIdx.x + kThreads < kPieces) copy16(dst + 4 * kThreads, src[1] + r * step[1]);
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
