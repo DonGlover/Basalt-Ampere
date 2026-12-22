@@ -71,8 +71,11 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
-card in the same way as the main card's.
+`--kv int8` is not scored here. On two RTX 3090s in peer mode at 300 W without card-to-card access, the full suite with
+`--spec 4`, `--kv fp8` and `--max-context 34000` scored the previous build at KLD 0.005903 +/- 0.000156 and top-1 97.35 +/-
+0.06%, PPL ratio 1.005023 +/- 0.000190; with the second card computing its prompt pairs below `sm_89` it scored KLD 0.005928
++/- 0.000159 and top-1 97.32 +/- 0.06%, PPL ratio 1.005075 +/- 0.000191. The paired difference (previous minus candidate) was
+KLD -0.000025 +/- 0.000023 and top-1 +0.029% +/- 0.018%, within two paired error bars and the same as the single-card result above.
 
 ## Reproduce
 
