@@ -19,6 +19,7 @@
 // the block output are FP32 rows (the block output may be the routed experts' combine, formed here), the injection
 // coefficients are carried raw (gate 2 sigmoid(inj / 4) applied where read), the norm gain is the FP32 (1 + w), the
 // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
+#include "basalt/kernels/e4m3.cuh"
 #include "basalt/log.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -415,7 +416,7 @@ AdaScratch ada_scratch(bool allocate) {
 __device__ __forceinline__ float ada_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float ada_silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float ada_fp8_to_f32(std::uint8_t b) {
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
+    return basalt::kernels::e4m3_f32(b);
 }
 
 __device__ __forceinline__ float ada_warp_sum(float v) {

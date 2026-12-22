@@ -3,6 +3,9 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cstdint>
+
+#include "basalt/kernels/e4m3.cuh"
+
 // src/kernels/cuda/fp4_cvt.cuh - the E2M1 / E4M3 -> FP16 conversions, shared by the tile experts (expert_tile.cuh) and
 // the v3 prompt attention (qsa_prompt_attn.cu) and the decode verify attention (qsa_dec_attn.cu). cvt.rn.f16x2.e2m1x2 / cvt.rn.f16x2.e4m3x2 exist only on the arch- and
 // family-specific targets, so only translation units built for BASALT_CUDA_ARCH_A include this header.
@@ -34,18 +37,9 @@ __device__ __forceinline__ void e4m3x4_f16x2(uint32_t w, uint32_t& lo, uint32_t&
     asm("{ .reg .b16 h0, h1; mov.b32 {h0, h1}, %2; cvt.rn.f16x2.e4m3x2 %0, h0; cvt.rn.f16x2.e4m3x2 %1, h1; }"
         : "=r"(lo), "=r"(hi) : "r"(w));
 #else
-    auto cvt1 = [](uint32_t b) -> uint32_t {
-        const uint32_t s = (b & 0x80u) << 8;
-        const uint32_t e = (b >> 3) & 0xfu;
-        const uint32_t m = b & 0x7u;
-        if (e == 0xfu && m == 0x7u) return s | 0x7e00u;
-        if (e > 0) return s | ((e + 8u) << 10) | (m << 7);
-        if (m == 0) return s;
-        const uint32_t shift = (m >= 4u) ? 1u : (m >= 2u) ? 2u : 3u;
-        return s | ((9u - shift) << 10) | (((m << shift) & 0x7u) << 7);
-    };
-    lo = cvt1(w & 0xffu) | (cvt1((w >> 8) & 0xffu) << 16);
-    hi = cvt1((w >> 16) & 0xffu) | (cvt1((w >> 24) & 0xffu) << 16);
+    const __half2 l = e4m3x2_f16x2(w), h = e4m3x2_f16x2(w >> 16);
+    lo = *reinterpret_cast<const uint32_t*>(&l);
+    hi = *reinterpret_cast<const uint32_t*>(&h);
 #endif
 }
 

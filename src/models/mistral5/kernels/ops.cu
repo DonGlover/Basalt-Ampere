@@ -109,7 +109,7 @@ __global__ void mxfp8_to_bf16_kernel(const uint8_t* __restrict__ w, uint16_t* __
             const uint32_t codes = *reinterpret_cast<const uint32_t*>(block + 4 + 32 * s + 4 * j);
             for (int b = 0; b < 4; ++b) {
                 const uint8_t code = (uint8_t) (codes >> (8 * b));
-                const float v = (code & 0x7F) == 0x7F ? 0.0f : (float) *reinterpret_cast<const __nv_fp8_e4m3*>(&code) * scale;   // NaN codes as 0
+                const float v = (code & 0x7F) == 0x7F ? 0.0f : bk::e4m3_f32(code) * scale;   // NaN codes as 0
                 const __nv_bfloat16 h = __float2bfloat16(v);
                 y[i * 32 + 4 * j + b] = *reinterpret_cast<const uint16_t*>(&h);
             }

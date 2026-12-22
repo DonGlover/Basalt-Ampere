@@ -10,6 +10,8 @@
 
 #include <cstdint>
 
+#include "basalt/kernels/e4m3.cuh"
+
 namespace basalt::kernels::mxmma {
 
 /// MXFP8's UE8M0 block scale: 2^(u - 127), 0xFF (NaN) as 0, 0 as 2^-127.
@@ -51,7 +53,7 @@ __device__ __forceinline__ uint32_t s8x2_bf16x2(uint32_t w) {
 
 /// Two E4M3 codes (the low 16 bits) as an f16 pair, exactly.
 __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
+    const __half2 h = e4m3x2_f16x2(w);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 

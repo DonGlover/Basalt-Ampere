@@ -47,9 +47,7 @@ __device__ __forceinline__ uint8_t to_e4m3(float x) {
     return (uint8_t) __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
 }
 __device__ __forceinline__ float from_e4m3(uint8_t c) {
-    __nv_fp8_e4m3 v;
-    v.__x = c;
-    return (float) v;
+    return bk::e4m3_f32(c);
 }
 
 __device__ float fp8_group(const float (&x)[4], uint8_t* codes, int lane) {
