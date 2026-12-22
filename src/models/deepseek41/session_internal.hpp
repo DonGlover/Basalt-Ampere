@@ -306,7 +306,11 @@ private:
                 if (g) cudaGraphDestroy(g);
                 return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
             }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+            // Without node priorities: with cudaGraphInstantiateFlagUseNodePriority the attention branches (br_[0]/br_[1],
+            // priority greatest) run ahead of the stream_ chain (greatest + 1) as soon as the captured edges allow, and
+            // a T > 1 DSpark verify window is nondeterministic (its logits differ from run to run and a near-tie greedy
+            // token flips); without the flag the same window matches the eager path bit for bit (upstream #4044).
+            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, 0);
             cudaGraphDestroy(g);
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }

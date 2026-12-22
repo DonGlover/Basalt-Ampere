@@ -2,6 +2,7 @@
 #include "basalt/core/loader.hpp"
 
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/q8_bf16.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -79,6 +80,9 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
             }
             break;
         }
+        case Conv::Q8_0ToBf16:
+            q8_0_to_bf16(src, n / 34, out);
+            break;
     }
 }
 
@@ -90,6 +94,7 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::Bf16ToF32: return 2;
         case Conv::Bf16ToQ8_0:
         case Conv::Bf16ToQ4_0: return 64;
+        case Conv::Q8_0ToBf16: return 34;
         default: return 1;
     }
 }
@@ -104,6 +109,7 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::Bf16ToF32: return in * 2;
         case Conv::Bf16ToQ8_0: return in / 64 * 34;
         case Conv::Bf16ToQ4_0: return in / 64 * 18;
+        case Conv::Q8_0ToBf16: return in / 34 * 64;
         default: return in;
     }
 }
@@ -569,7 +575,9 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     size_t early_ram = 0;        // the tasks of those RAM reads, the first of host_reads
     for (size_t i = 0; i < items.size(); ++i) {
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
-        const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
+        // (a Q8_0 block of 34 bytes becomes 64: whole blocks per piece)
+        const uint64_t step = items[i].conv == Conv::Q8_0ToBf16 ? (kChunk / 4 / 34) * 34 :
+                              items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
         const bool from_file = items[i].from == nullptr;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
         std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;

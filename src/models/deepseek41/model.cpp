@@ -83,9 +83,21 @@ constexpr int kMxfp4 = 39;
 
 }  // namespace
 
+// The compressor and indexer kernels read these projections as BF16 (pack.cpp lets them arrive as BF16 or Q8_0, which
+// the loader converts to BF16 at load).
+bool bf16_kernel_tensor(const std::string& name) {
+    for (const char* suffix : {".attn_compressor_kv.weight", ".attn_compressor_gate.weight",
+                               ".indexer.attn_k.weight", ".indexer.attn_q_b.weight", ".indexer.proj.weight"}) {
+        const size_t n = std::strlen(suffix);
+        if (name.size() >= n && name.compare(name.size() - n, n, suffix) == 0) return true;
+    }
+    return false;
+}
+
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
     const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
+    if (bf16_kernel_tensor(name) && t.type == 8) return core::conv_out_bytes(core::Conv::Q8_0ToBf16, t.bytes);
     return widen ? t.bytes * 2 : t.bytes;
 }
 
@@ -137,9 +149,18 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         d.shape = t.shape;
         // the router reads its gate as F32; BF16 widens exactly (the compressor and indexer kernels read BF16)
         const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
+        // a Q8_0 compressor/indexer projection is dequantized to BF16 as it loads (pack.cpp allows both types)
+        const bool dequant = bf16_kernel_tensor(name) && t.type == 8;
+        if (dequant && t.bytes % 34 != 0) {
+            err = "incomplete Q8_0 blocks in " + name;
+            return false;
+        }
         if (widen) {
             d.type = 0;
             d.bytes = t.bytes * 2;
+        } else if (dequant) {
+            d.type = 30;
+            d.bytes = core::conv_out_bytes(core::Conv::Q8_0ToBf16, t.bytes);
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
@@ -155,7 +176,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
+        it.conv = dequant ? core::Conv::Q8_0ToBf16 : widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
