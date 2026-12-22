@@ -362,6 +362,88 @@ void bf16_blocks(Conv conv) {
     std::filesystem::remove(path);
 }
 
+// ggml's block_q8_0 -> nearest-even bf16 over several of a conversion's pieces, to host and to device memory
+void q8_bf16_blocks() {
+    const uint64_t blocks = ((5ull << 20) / 32) + 3;   // ~5 MiB of Q8_0: three 4 MiB pieces and a tail
+    const uint64_t bytes = blocks * 34;
+    const uint64_t off = 4098;
+    std::vector<uint8_t> raw(bytes);
+    std::mt19937 rng(17);
+    std::normal_distribution<float> g(0.f, 0.05f);
+    for (uint64_t b = 0; b < blocks; ++b) {
+        const float scale = (b % 97 == 0) ? 0.f : g(rng);
+        const uint16_t sh = basalt::kernels::f16_from_f32(scale);
+        std::memcpy(raw.data() + b * 34, &sh, 2);
+        for (int i = 0; i < 32; ++i) raw[b * 34 + 2 + (uint64_t) i] = (uint8_t) (int8_t) (int) std::lround(g(rng) * 200.f);
+    }
+    const std::string path = (std::filesystem::current_path() / "loader_q8_bf16_test.bin").string();
+    {
+        std::vector<uint8_t> pad(off, 0x5a);
+        std::FILE* fp = basalt::platform::open_file_utf8(path, "wb");
+        check(fp != nullptr, "open q8_0 bf16 test file");
+        if (fp == nullptr) return;
+        check(std::fwrite(pad.data(), 1, pad.size(), fp) == pad.size() &&
+                  std::fwrite(raw.data(), 1, raw.size(), fp) == raw.size(),
+              "write q8_0 bf16 test file");
+        std::fclose(fp);
+    }
+    std::vector<uint8_t> want(blocks * 64);
+    for (uint64_t b = 0; b < blocks; ++b) {
+        uint16_t sh;
+        std::memcpy(&sh, raw.data() + b * 34, 2);
+        const float scale = basalt::kernels::f32_from_f16(sh);
+        for (int i = 0; i < 32; ++i) {
+            const int8_t q = (int8_t) raw[b * 34 + 2 + (uint64_t) i];
+            const float v = scale * (float) q;
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            const uint16_t h = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // nearest even
+            std::memcpy(want.data() + b * 64 + (uint64_t) i * 2, &h, 2);
+        }
+    }
+    check(conv_out_bytes(Conv::Q8_0ToBf16, bytes) == want.size(), "q8_0 -> bf16 output bytes");
+    for (const bool to_dev : {false, true}) {
+        if (to_dev && !has_device()) continue;
+        std::vector<uint8_t> got(want.size());
+        void* dev = nullptr;
+        if (to_dev && cudaMalloc(&dev, got.size()) != cudaSuccess) {
+            check(false, "q8_0 bf16 device buffer");
+            continue;
+        }
+        LoadPlan plan;
+        LoadItem it;
+        it.file = plan.file(path);
+        it.off = off;
+        it.bytes = bytes;
+        if (to_dev) it.dev = dev;
+        else it.host = got.data();
+        it.conv = Conv::Q8_0ToBf16;
+        plan.add(it);
+        Loader loader;
+        std::string err;
+        check(loader.run(plan, err), "q8_0 -> bf16 run");
+        if (to_dev) {
+            cudaMemcpy(got.data(), dev, got.size(), cudaMemcpyDeviceToHost);
+            cudaFree(dev);
+        }
+        check(got == want, to_dev ? "q8_0 -> bf16 on the device" : "q8_0 -> bf16 in host memory");
+    }
+    {   // a range that is not whole blocks
+        std::vector<uint8_t> out(64);
+        LoadPlan plan;
+        LoadItem it;
+        it.file = plan.file(path);
+        it.bytes = 100;
+        it.host = out.data();
+        it.conv = Conv::Q8_0ToBf16;
+        plan.add(it);
+        Loader loader;
+        std::string err;
+        check(!loader.run(plan, err), "a q8_0 -> bf16 range of partial blocks is refused");
+    }
+    std::filesystem::remove(path);
+}
+
 void errors(const TestFile& f) {
     std::vector<uint8_t> dst(4096);
     {   // a read past the end of the file
@@ -625,6 +707,7 @@ int main() {
     conversions(f);
     bf16_blocks(Conv::Bf16ToQ8_0);
     bf16_blocks(Conv::Bf16ToQ4_0);
+    q8_bf16_blocks();
     errors(f);
     host_aligned(f);
     adjacent_device_allocations();

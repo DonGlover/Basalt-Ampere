@@ -126,8 +126,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 } else if (suf == "attn_compressor_kv.weight" || suf == "attn_compressor_gate.weight" ||
                            suf == "indexer.attn_k.weight" || suf == "indexer.attn_q_b.weight" ||
                            suf == "indexer.proj.weight") {
-                    ok = type == 30;
-                    want = "BF16 (type 30)";
+                    ok = type == 30 || type == 8;   // the loader dequantizes Q8_0 to BF16 as it loads
+                    want = "BF16 (type 30) or Q8_0 (type 8)";
                 }
             }
         }
@@ -332,7 +332,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const size_t want = engram_row_bytes(e.type, e.row_values);   // the whole row: blocks of 32 values, or of 256
         if (want == 0 || row_bytes_u != want) {
             err = path + ": the Engram rows are type " + std::to_string(e.type) + " of " + std::to_string(row_bytes_u) +
-                  " bytes; IQ4_NL, Q5_K, Q6_K, MXFP4 and MXFP8 rows are read";
+                  " bytes; Q4_K, Q5_K, Q6_K, IQ4_NL, MXFP4, Q2_0 and MXFP8 rows are read";
             return false;
         }
         e.row_bytes = (uint32_t) row_bytes_u;

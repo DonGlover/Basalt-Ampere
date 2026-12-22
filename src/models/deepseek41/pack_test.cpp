@@ -279,7 +279,7 @@ int main() {
         expect_reject(sp, "expert layer past section end", "bad line");
     }
 
-    // 6. Engram rejections.
+    // 6. Engram rejections. (type_id 8 Q8_0 is not an Engram row type; Q4_K 12 and Q2_0 42 are read)
     {
         Spec sp;
         sp.engram_meta = R"({"section":"engram","row_values":256,"row_bytes":144,"type_id":20})";
@@ -288,10 +288,10 @@ int main() {
     {
         Spec sp;
         sp.engram_meta =
-            R"({"section":"engram","rows":5,"row_values":256,"row_bytes":144,"type_id":12,)"
+            R"({"section":"engram","rows":5,"row_values":256,"row_bytes":144,"type_id":8,)"
             R"("ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
             R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
-        expect_reject(sp, "unsupported engram type Q4_K", "Q6_K, MXFP4 and MXFP8");
+        expect_reject(sp, "unsupported engram type Q8_0", "Q2_0 and MXFP8");
     }
     {
         Spec sp;
@@ -420,6 +420,21 @@ int main() {
         std::string err;
         check(try_open(sp, p, err), "valid F32/BF16 native tensors + F32/BF16 router + Q8_0 attn_kv accepted", err);
     }
+    // compressor and indexer projections may also arrive as Q8_0 (the loader dequantizes them to BF16)
+    {
+        Spec sp;
+        sp.tensors =
+            R"({"token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":32},)"
+            R"("output_norm.weight":{"type_id":0,"shape":[256],"offset":32,"bytes":16},)"
+            R"("blk.0.attn_compressor_kv.weight":{"type_id":8,"shape":[256,16],"offset":48,"bytes":16},)"
+            R"("blk.0.attn_compressor_gate.weight":{"type_id":8,"shape":[256,16],"offset":64,"bytes":16},)"
+            R"("blk.0.indexer.attn_k.weight":{"type_id":8,"shape":[256,16],"offset":80,"bytes":16},)"
+            R"("blk.0.indexer.attn_q_b.weight":{"type_id":8,"shape":[256,16],"offset":96,"bytes":16},)"
+            R"("blk.0.indexer.proj.weight":{"type_id":8,"shape":[256,16],"offset":112,"bytes":16}})";
+        Pack p;
+        std::string err;
+        check(try_open(sp, p, err), "Q8_0 compressor and indexer projections accepted", err);
+    }
     for (const auto& [tname, tid, want] : std::vector<std::tuple<const char*, int, const char*>>{
              {"blk.0.hc_attn_fn.weight", 8, "expected F32 (type 0)"},
              {"blk.1.hc_ffn_fn.weight", 30, "expected F32 (type 0)"},
@@ -427,11 +442,11 @@ int main() {
              {"blk.0.exp_probs_b_vl.bias", 8, "expected F32 (type 0)"},
              {"output_norm.weight", 8, "expected F32 (type 0)"},
              {"blk.0.ffn_gate_inp.weight", 8, "expected F32 (type 0) or BF16 (type 30)"},
-             {"blk.0.attn_compressor_kv.weight", 8, "expected BF16 (type 30)"},
-             {"blk.0.attn_compressor_gate.weight", 0, "expected BF16 (type 30)"},
-             {"blk.0.indexer.attn_k.weight", 8, "expected BF16 (type 30)"},
-             {"blk.0.indexer.attn_q_b.weight", 0, "expected BF16 (type 30)"},
-             {"blk.0.indexer.proj.weight", 8, "expected BF16 (type 30)"},
+             {"blk.0.attn_compressor_kv.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.attn_compressor_gate.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.indexer.attn_k.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.indexer.attn_q_b.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
+             {"blk.0.indexer.proj.weight", 0, "expected BF16 (type 30) or Q8_0 (type 8)"},
          }) {
         Spec sp;
         sp.tensors = std::string(R"({"token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":32},")") +
