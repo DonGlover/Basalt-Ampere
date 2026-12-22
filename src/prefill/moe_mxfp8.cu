@@ -716,7 +716,7 @@ __device__ __forceinline__ uint32_t e4m3_b_f16(uint32_t b) {
         const uint32_t p = 31u - __clz(m);
         return s | ((6u + p) << 10) | (((m << (3u - p)) & 7u) << 7);
     }
-    if (e == 15u && m == 7u) return s | 0x7E00u;
+    if (e == 15u && m == 7u) return 0u;
     return s | ((e + 8u) << 10) | (m << 7);
 }
 __device__ __forceinline__ uint32_t e4m3x2_f16x2(uint32_t w) {
@@ -992,18 +992,6 @@ __global__ void dequant_weights_bf16_kernel(const uint8_t* __restrict__ w, int64
     const uint32_t sb = (scales >> ((lane >> 3) * 8)) & 0xFFu;
     store_bf16_4(codes, sb, out + (size_t) r * (size_t) cols + (size_t) blk + (size_t) (lane << 2));
 }
-__global__ void dequant_act_bf16_kernel(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, int64_t rows,
-                                        int64_t cols, uint16_t* __restrict__ out) {
-    const int gpr = (int) (cols >> 7);
-    const int64_t r = blockIdx.x;
-    const int g = (int) blockIdx.y * (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
-    if (r >= rows || g >= gpr) return;
-    const int lane = threadIdx.x & 31;
-    const uint32_t c4 = *reinterpret_cast<const uint32_t*>(codes + (size_t) r * (size_t) cols + (size_t) (g << 7) +
-                                                             (size_t) (lane << 2));
-    const uint32_t sb = scales[(size_t) r * (size_t) (cols >> 5) + (size_t) (g << 2) + (size_t) (lane >> 3)];
-    store_bf16_4(c4, sb, out + (size_t) r * (size_t) cols + (size_t) (g << 7) + (size_t) (lane << 2));
-}
 #endif  // BASALT_CUDA_CC < 89
 
 }  // namespace
@@ -1023,22 +1011,8 @@ void dequant_weights_bf16(const uint8_t* w, int64_t rows, int64_t cols, uint16_t
     dequant_weights_bf16_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(w, rows, cols, out);
     ck("dequant_weights_bf16");
 }
-void dequant_act_bf16(const void* act, int64_t rows, int64_t cols, uint16_t* out, void* stream) {
-    if (rows <= 0) return;
-    if (cols % 128 != 0) {
-        basalt::log::error("basalt", "prefill mxfp8: dequant_act_bf16 cols %lld", (long long) cols);
-        std::exit(1);
-    }
-    const int gpr = (int) (cols >> 7);
-    const int threads = gpr <= 32 ? gpr * 32 : 256;
-    const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
-    const auto* codes = static_cast<const uint8_t*>(act);
-    dequant_act_bf16_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(codes, codes + scale_off(rows, cols), rows, cols, out);
-    ck("dequant_act_bf16");
-}
 #else
 void dequant_weights_bf16(const uint8_t*, int64_t, int64_t, uint16_t*, void*) {}
-void dequant_act_bf16(const void*, int64_t, int64_t, uint16_t*, void*) {}
 #endif
 
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {

@@ -1,4 +1,5 @@
-// The prompt path's dense products below sm_89: mxfp8_to_bf16 against the CPU decoder bit for bit, the expanded matrix
+// The prompt path's dense products below sm_89: mxfp8_to_bf16 and dequant_weights_bf16 against the CPU decoder bit for
+// bit, the expanded matrix
 // through cuBLAS against an FP64 product and against the MXFP8 product it replaces, and a row's independence of the rows
 // beside it.  --bench adds the expansion's and the product's rates.
 #include "basalt/artifact/dequant.hpp"
@@ -40,7 +41,7 @@ void gemm(cublasHandle_t h, const uint16_t* w, int n, int K, const uint16_t* x, 
 
 template <class F>
 double median_s(F f) {
-    f();
+    for (int i = 0; i < 20; ++i) f();
     CK(cudaDeviceSynchronize());
     std::vector<double> t;
     for (int i = 0; i < 7; ++i) {
@@ -95,6 +96,42 @@ int main(int argc, char** argv) {
         cudaFree(dw);
         cudaFree(dy);
     }
+#if BASALT_CUDA_CC < 89
+    {   // dequant_weights_bf16: every code and scale byte, non-multiple row counts and several groups per row, bit for bit
+        const int rows = 257, cols = 384, gpr = cols / 128;
+        std::vector<uint8_t> w((size_t) rows * gpr * 132);
+        for (auto& v : w) v = (uint8_t) rng();
+        for (int b = 0; b < 256; ++b) {
+            for (int i = 0; i < 128; ++i) w[(size_t) b * 132 + 4 + i] = (uint8_t) (i + (b % 2) * 128);
+            for (int s = 0; s < 4; ++s) w[(size_t) (b + 256) * 132 + s] = (uint8_t) b;
+        }
+        uint8_t* dw;
+        uint16_t* dy;
+        CK(cudaMalloc(&dw, w.size()));
+        CK(cudaMalloc(&dy, (size_t) rows * cols * 2));
+        CK(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
+        mx::dequant_weights_bf16(dw, rows, cols, dy, nullptr);
+        CK(cudaDeviceSynchronize());
+        std::vector<uint16_t> y((size_t) rows * cols);
+        CK(cudaMemcpy(y.data(), dy, y.size() * 2, cudaMemcpyDeviceToHost));
+        long bad = 0;
+        float ref[128];
+        for (int r = 0; r < rows; ++r)
+            for (int g = 0; g < gpr; ++g) {
+                basalt::dequantize_mxfp8(w.data() + ((size_t) r * gpr + g) * 132, ref);
+                for (int i = 0; i < 128; ++i) {
+                    const __nv_bfloat16 h = __float2bfloat16(ref[i]);
+                    uint16_t rv;
+                    std::memcpy(&rv, &h, 2);
+                    bad += rv != y[(size_t) r * cols + (size_t) g * 128 + i];
+                }
+            }
+        std::printf("dequant_weights_bf16 against the CPU decoder: %ld of %d values differ\n", bad, rows * cols);
+        fails += bad != 0;
+        cudaFree(dw);
+        cudaFree(dy);
+    }
+#endif
 
     cublasHandle_t h;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return 1;
@@ -169,7 +206,11 @@ int main(int argc, char** argv) {
         CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
         old_err = errors("MXFP8 product (replaced)");
 #endif
+#if BASALT_CUDA_CC < 89
+        const auto expand = [&] { mx::dequant_weights_bf16(dw, n, K, dwb, nullptr); };
+#else
         const auto expand = [&] { mk::mxfp8_to_bf16(dw, dwb, (int64_t) n * blocks, nullptr); };
+#endif
         expand();
         gemm(h, dwb, n, K, dxb, rows, dy);
         CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
