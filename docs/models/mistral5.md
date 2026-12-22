@@ -89,15 +89,18 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. With layer staging, up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
+  of up to 16,384 rows (176 rows when a second card computes below). With layer staging, up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions. When the card has no room for two
   layers' staging at the minimum chunk width, the path stages one layer at a time instead of falling back to decode windows.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   From `sm_89` on the MXFP8 projections are W8A8 products on the FP8 tensor cores (activations rounded to E4M3 per 32 values);
   below it each matrix is expanded to BF16 and multiplied by cuBLAS against BF16 rows; the experts are grouped by expert against their
-  MXFP4 bytes (from `sm_89` on the FP8 tensor cores, below it on the int8 ones); the DeltaProduct state is kept as the rows go. Shorter reads run
-  as decode windows.
+  MXFP4 bytes (from `sm_89` on the FP8 tensor cores, below it on the int8 ones, except when a second card computes below); the DeltaProduct state is kept as the rows go. Shorter reads run
+  as decode windows. When one second card holds expert homes and the main card reaches it only through the host, it computes its
+  homes' pairs and half of each layer's page-locked RAM experts' in the reads, staging those experts over its own link, and one
+  weighted partial row a token comes back through the host; both cards' links then carry a pass's copies. Below `sm_89` the
+  experts the second card computes use the FP16 tensor cores (the E4M3 and E2M1 values widened exactly to FP16).
 - **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
   rows beside it: drafting gives plain decoding's tokens.

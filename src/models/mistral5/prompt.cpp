@@ -32,10 +32,10 @@ namespace {
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39;
-// The FP8 product takes MXFP4 weights from sm_89 on; below it the MXFP4 experts run through MMQ on the int8 tensor cores,
-// kInt8Rows rows at a time, which bounds the FP32 H held between the two products.  Below sm_89 the FP8 tensor cores are
-// missing too: each dense MXFP8 matrix is expanded to BF16 (exactly) into a working buffer and multiplied by cuBLAS
-// against BF16 rows, the activations through a buffer of the same kDenseBytes.
+// Below sm_89 the FP8 tensor cores are missing: each dense MXFP8 matrix is expanded to BF16 (exactly) into a working
+// buffer and multiplied by cuBLAS against BF16 rows.  The MXFP4 experts run through MMQ on the int8 tensor cores; when
+// one second card computes the prompt's pairs (prompt_peer.cpp), both cards use the FP16 fallback GEMM instead
+// (prefill/moe_mxfp8.cu).  kInt8Rows rows of the dense MLP's FP32 H are held between the two products.
 constexpr bool kPreSm89 = BASALT_CUDA_CC < 89;
 constexpr int64_t kInt8Rows = 4096;
 constexpr int64_t kDenseBytes = 128ll << 20;
@@ -54,6 +54,7 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
     free_all();
+    close_peer_run();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
@@ -151,11 +152,11 @@ bool PromptPath::init(std::string& err) {
     selective_ = !m_.tier()->peer() && std::none_of(layers.begin(), layers.begin() + m_.geo().n_moe, [](const ExpertLayer& e) {
         return e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4;
     });
-    return open_bounce(err);
+    return open_bounce(err) && open_peer_run();
 }
 
-// The bytes of the buffers alloc_all takes (the staging apart).
-uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
+// The bytes of the buffers alloc_all takes (the staging apart), with or without the below-sm_89 int8 expert buffers.
+uint64_t buffer_bytes_for(const Geometry& g, int64_t context, int rows, bool int8) {
     const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     Work w;
@@ -164,22 +165,40 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     sum += mx::act_bytes(R, wide);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
-    if (kPreSm89) {
+    if (kPreSm89 && int8) {
         const int64_t Q = std::min(R, kInt8Rows) * g.n_used, F = g.n_ff_exp;
+        const int64_t H = std::max(Q * F, std::min<int64_t>(R, kInt8Rows) * std::max<int64_t>(g.n_ff, g.n_ff_exp));
         int device = 0;
         cudaGetDevice(&device);
-        sum += mmq::q8_bytes(Q, LT) + mmq::q8_bytes(Q, F) + (uint64_t) Q * F * 4 + (uint64_t) Q * 4 + mmq::Context::fixup_bytes(device) + 2 * (uint64_t) kDenseBytes;
+        sum += mmq::q8_bytes(Q, LT) + mmq::q8_bytes(Q, F) + (uint64_t) H * 4 + (uint64_t) Q * 4 +
+               mmq::Context::fixup_bytes(device);
+    }
+    if (kPreSm89) {
+        if (!int8) {
+            const int64_t H = std::min<int64_t>(R, kInt8Rows) * std::max<int64_t>(g.n_ff, g.n_ff_exp);
+            sum += (uint64_t) H * 4;
+        }
+        sum += 2 * (uint64_t) kDenseBytes;
     }
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
+uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
+    return buffer_bytes_for(g, context, rows, true);
+}
+
 uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
     return buffer_bytes(g, context, kHomeChunk) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+// With a second card computing (prompt_peer.cpp), the choices' split and its parts beside.
+uint64_t PromptPath::work_bytes(int rows) const {
+    const Geometry& g = m_.geo();
+    const uint64_t peer = pr_.enabled ? 2 * ((uint64_t) rows * g.n_latent * 4 + 2 * (uint64_t) rows * g.n_used * 4) : 0;
+    return buffer_bytes_for(g, m_.context(), rows, !pr_.enabled) + peer;
+}
 
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
@@ -197,24 +216,34 @@ cudaError_t PromptPath::alloc_all() {
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
     if (kPreSm89) {
-        const int64_t Q = std::min(R, kInt8Rows) * g.n_used, F = g.n_ff_exp;
-        xq_int8_ = a(mmq::q8_bytes(Q, LT)), xq_h_ = a(mmq::q8_bytes(Q, F));
-        h_ = (float*) a((size_t) Q * F * 4);
-        iota_ = (int32_t*) a((size_t) Q * 4);
-        dense_x_ = (uint16_t*) a((size_t) kDenseBytes), dense_w_ = (uint16_t*) a((size_t) kDenseBytes);
-        if (ok) {
-            std::vector<int32_t> iota((size_t) Q);
-            std::iota(iota.begin(), iota.end(), 0);
-            ok = cudaMemcpy(iota_, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+        const int64_t dense_H = std::min<int64_t>(R, kInt8Rows) * std::max<int64_t>(g.n_ff, g.n_ff_exp);
+        int64_t H = dense_H;
+        if (!pr_.enabled) {
+            const int64_t Q = std::min(R, kInt8Rows) * g.n_used, F = g.n_ff_exp;
+            H = std::max(Q * F, dense_H);
+            xq_int8_ = a(mmq::q8_bytes(Q, LT)), xq_h_ = a(mmq::q8_bytes(Q, F));
+            iota_ = (int32_t*) a((size_t) Q * 4);
+            if (ok) {
+                std::vector<int32_t> iota((size_t) Q);
+                std::iota(iota.begin(), iota.end(), 0);
+                ok = cudaMemcpy(iota_, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            if (!mmq_) mmq_ = std::make_unique<mmq::Context>();
+            ok = ok && mmq_->reserve_fixup();
+            if (ok) mmq::load(kTypeMxfp4, F, true), mmq::load(kTypeMxfp4, LT, true);
         }
-        if (!mmq_) mmq_ = std::make_unique<mmq::Context>();
-        ok = ok && mmq_->reserve_fixup();
-        if (ok) mmq::load(kTypeMxfp4, F, true), mmq::load(kTypeMxfp4, LT, true);
+        h_ = (float*) a((size_t) H * 4);
+        dense_x_ = (uint16_t*) a((size_t) kDenseBytes), dense_w_ = (uint16_t*) a((size_t) kDenseBytes);
     }
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
     blas_ws_ = a(kBlasWorkspace);
+    if (pr_.enabled) {
+        pr_.mine = (int32_t*) a((size_t) 2 * P * 4);
+        pr_.theirs = (int32_t*) a((size_t) 2 * P * 4);
+        pr_.part_main = (float*) a((size_t) 2 * R * LT * 4);
+    }
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -233,6 +262,9 @@ void PromptPath::free_all() {
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
+    xq_int8_ = xq_h_ = nullptr;
+    h_ = nullptr;
+    iota_ = nullptr;
     pass_streams_.clear();
     pass_io_.clear();
     hold_ = false;
@@ -264,6 +296,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return false;
     }
     tier->settle();
+    pr_.active = pr_.enabled;
+    pr_.calls = 0;
+    pr_.pending.clear();
+    if (pr_.active) open_peer_staging(slot);
+    // a layer's page-locked RAM experts the second card takes: every other one, at most what its staging holds
+    const auto x_of = [&](int pinned) { return std::min(pinned / 2, pr_.xcap); };
     const auto fallback = [&] {
         free_all();
         if (!restore_tier(st, err)) return false;
@@ -274,8 +312,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const auto most_off = [&] {
         int most = 0;
         for (int l = 0; l < NL; ++l) {
-            int n = 0;
-            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            int n = 0, pin = 0;
+            for (int e = 0; e < NE; ++e) {
+                const core::ExpertTier::Source src = tier->locate(l, e);
+                const bool off = src.dev == nullptr && !(pr_.active && src.peer);
+                n += off;
+                pin += off && !src.peer && pr_.xcap > 0 && tier->pinned_blob(l, e) != nullptr;
+            }
+            n -= x_of(pin);
             most = std::max(most, n);
         }
         return selective_ ? std::min(most, iq::kGroup) : most;
@@ -388,11 +432,35 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                           "pass)", pass_cap(), rows_);
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+    std::vector<const void*> pup, pdn;
+    std::vector<uint8_t> pmap;
+    if (pr_.active) pup.assign((size_t) NL * NE, nullptr), pdn.assign((size_t) NL * NE, nullptr), pmap.assign((size_t) NL * NE, 0);
+    pr_.pram.assign((size_t) NL, {});
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0;
+        int pin = 0;
+        if (pr_.xcap > 0)
+            for (int e = 0; e < NE; ++e) {
+                const core::ExpertTier::Source src = tier->locate(l, e);
+                pin += !src.dev && !src.peer && tier->pinned_blob(l, e) != nullptr;
+            }
+        const int xl = x_of(pin);
+        int seen = 0, taken = 0;
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
             const uint8_t* dev = src.dev;
+            const size_t at = (size_t) l * NE + e;
+            if (!dev && !src.peer && taken < xl && tier->pinned_blob(l, e) != nullptr && (seen++ & 1) == 0) {
+                // a RAM expert the second card stages over its own link and computes
+                const uint8_t* p = pr_.pstaging + ((size_t) (l & 1) * pr_.xcap + taken) * slot;
+                pr_.pram[(size_t) l].push_back({taken++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes});
+                pmap[at] = 1, pup[at] = p, pdn[at] = p + m_.pack().experts[(size_t) l].layout.down_off;
+                continue;
+            }
+            if (!dev && pr_.active && src.peer) {   // the second card computes it where it lives
+                pmap[at] = 1, pup[at] = src.peer, pdn[at] = src.peer + m_.pack().experts[(size_t) l].layout.down_off;
+                continue;
+            }
             if (!dev) {
                 dev = staging_ + ((size_t) (l % stage_layers_) * stage_n_ + k) * slot;
                 Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
@@ -411,6 +479,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             dn[(size_t) l * NE + e] = dev + m_.pack().experts[(size_t) l].layout.down_off;
         }
     }
+    if (pr_.active && !write_peer_tables(up, dn, pup, pdn, pmap, st)) {
+        free_all();
+        err = "cannot write the second card's prompt tables";
+        return false;
+    }
     cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     if (cudaStreamSynchronize(st) != cudaSuccess) {
@@ -427,6 +500,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     began_ = false;
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
+    end_peer();
     free_all();
     if (used_) {
         basalt::log::info("basalt mistral5", "prompt experts: %lld used, %lld copied, %lld from file",
@@ -545,6 +619,7 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 }
 
 void PromptPath::start(cudaStream_t st) {
+    start_peer();
     if (!staging_ || selective_) return;
     for (int b = 0; b < stage_layers_; ++b) cudaEventRecord(done_[b], st);   // the chunk before's last reads of the staging come first
     for (int l = 0; l < std::min(stage_layers_, m_.geo().n_moe); ++l) issue(l);
@@ -579,7 +654,7 @@ void PromptPath::dense_bf16(const Mx8& m, const float* x, int rows, float* y, cu
     const int64_t n_step = fit / 16 * 16;
     for (int64_t n0 = 0; n0 < m.rows; n0 += n_step) {
         const int64_t n = std::min(n_step, m.rows - n0);
-        mxfp8_to_bf16(m.w + (size_t) n0 * (K / 128) * 132, dense_w_, n * (K / 128), st);
+        mx::dequant_weights_bf16(m.w + (size_t) n0 * (K / 128) * 132, n, K, dense_w_, st);
         for (int r = 0; r < rows; r += (int) fit) {
             const int part = (int) std::min<int64_t>(fit, rows - r);
             bk::f32_to_bf16_bulk(x + (size_t) r * K, dense_x_, (int64_t) part * K, st);
@@ -651,6 +726,8 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     bf16_lo(x, xb_, n, st);
     gemm_bf16(router, g.n_expert, E, xb_, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
+    pr_.lat_src = lat;
+    pr_.rw_src = rw;
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
@@ -731,12 +808,15 @@ void PromptPath::int8_experts(int l, const float* lat, const int32_t* ids, int r
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     if (selective_) return iq_experts(l, lat, ids, rows, out, st);
+    pr_.lat_src = lat;
+    if (pr_.active) ids = experts_peer(l, ids, rows, st);   // the second card's pairs go out first and run beside
     const ExpertLayer& layer = m_.pack().experts[(size_t) l];
     const auto* up = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * g.n_expert);
     const bool mx4 = layer.gu_type == kTypeMxfp4 && layer.d_type == kTypeMxfp4;
-    if (mx4 && !kPreSm89) mx::quantize_tokens(lat, rows, g.n_latent, g.n_latent, xq_lat_, st);
+    const bool int8 = kPreSm89 && !pr_.active;
+    if (mx4 && !int8) mx::quantize_tokens(lat, rows, g.n_latent, g.n_latent, xq_lat_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % stage_layers_], 0);
-    if (mx4 && kPreSm89) {
+    if (mx4 && int8) {
         int8_experts(l, lat, ids, rows, out, st);
     } else if (mx4) {
         const auto* dn = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * g.n_expert);
