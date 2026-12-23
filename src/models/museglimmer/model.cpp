@@ -267,7 +267,7 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
         }
         const bool ok = draft ? (ty == 2 || ty == 8 || ty == 12 || ty == 13 || ty == 14 || ty == kTypeBF16)
                               : ((ty >= 6 && ty <= 8) || (ty >= 10 && ty <= 14) || (ty >= 16 && ty <= 23) ||
-                                 ty == 29 || ty == kTypeBF16 || ty == 40);
+                                 ty == 29 || ty == kTypeBF16 || ty == 40 || ty == 42);
         const uint64_t rb = ty == 2 ? bk::native_mmvq_weight_bytes(ty, (int) K, 1) : bk::iq_row_bytes(ty, K);
         if (!ok || K <= 0 || K % 256 || rows <= 0 || !rb || t->bytes != rb * rows || t->shape.size() != 2 ||
             t->shape[0] != (uint64_t) K || t->shape[1] != (uint64_t) rows ||
