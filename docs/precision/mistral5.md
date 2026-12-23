@@ -26,10 +26,15 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   experts sit where.
 - **Prompt:** from `sm_89` on the MXFP8 projections are W8A8 products on the FP8 tensor cores (activations rounded to E4M3 per
   32 values); below it the matrices are expanded exactly to BF16 and multiplied by cuBLAS against BF16 rows, FP32 out; the experts run grouped by expert against their MXFP4 bytes: from `sm_89` on the FP8
-  block-scaled tensor cores (activations in E4M3), below it on the int8 tensor cores (activations in q8_1). A read of 32 rows or
-  fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
+  block-scaled tensor cores (activations in E4M3), below it on the int8 tensor cores (activations in q8_1), except in a read
+  where one second card without card-to-card access computes its pairs and half of the RAM experts' below `sm_89`: then both
+  cards run their pairs on the FP16 tensor cores (the E4M3 and E2M1 values widened exactly to FP16, FP32 block scales). A read
+  of 32 rows or fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
   a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
   FP32 bits; both are within 1e-6 of an FP64 reference.
+- **Peer prompt reads:** in a prompt read with one second card without card-to-card access, the second card sums its pairs of a
+  row into one weighted partial row, which takes one slot of the main card's weighted sum, so the row's latent sum is added in a
+  different order from a read that stages every RAM expert on the main card and differs in the last FP32 bits.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows.
 - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
@@ -66,8 +71,11 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
-card in the same way as the main card's.
+`--kv int8` is not scored here. On two RTX 3090s in peer mode at 300 W without card-to-card access, the full suite with
+`--spec 4`, `--kv fp8` and `--max-context 34000` scored the previous build at KLD 0.005903 +/- 0.000156 and top-1 97.35 +/-
+0.06%, PPL ratio 1.005023 +/- 0.000190; with the second card computing its prompt pairs below `sm_89` it scored KLD 0.005928
++/- 0.000159 and top-1 97.32 +/- 0.06%, PPL ratio 1.005075 +/- 0.000191. The paired difference (previous minus candidate) was
+KLD -0.000025 +/- 0.000023 and top-1 +0.029% +/- 0.018%, within two paired error bars and the same as the single-card result above.
 
 ## Reproduce
 
