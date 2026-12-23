@@ -29,10 +29,6 @@ __device__ __forceinline__ void mma16816(float* c, const unsigned* a, uint32_t b
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
-    return basalt::prefill::fp4_scale_f16x2(x);
-}
-
 __device__ __forceinline__ int swa_ada(int rr, int lb) { return rr * kAdaAStride + (lb ^ ((rr & 7) << 4)); }
 
 template<class Table>
@@ -312,7 +308,7 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                 bp[r] = blk + 4;
                 const uint32_t sc = *reinterpret_cast<const uint32_t*>(blk);
 #pragma unroll
-                for (int sb = 0; sb < 4; ++sb) s2[r][sb] = ue4m3_f16x2((sc >> (sb * 8)) & 0xFFu);
+                for (int sb = 0; sb < 4; ++sb) s2[r][sb] = basalt::prefill::fp4_moe_scale((sc >> (sb * 8)) & 0xFFu);
             }
 
             auto step = [&](int sb) {

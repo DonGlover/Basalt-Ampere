@@ -238,7 +238,7 @@ __global__ void moe_packed_decode_kernel(uint32_t* same_out, uint32_t* mixed_out
     const int pair = (i * 251 + 17) & 4095;
     const uint32_t sb = (uint32_t) (pair & 255);
     const uint32_t c = (uint32_t) (pair >> 8);
-    const uint32_t scale = basalt::prefill::fp4_scale_f16x2(sb);
+    const uint32_t scale = basalt::prefill::fp4_moe_scale(sb);
     uint32_t b0, b1;
     const uint32_t raw_same = c * 0x1111u;
     basalt::prefill::fp4_moe_packed_b0_b1((uint16_t) raw_same, scale, b0, b1);
@@ -294,7 +294,7 @@ void moe_packed_decode_checks() {
     dump_vec(mx);
 }
 
-// The actual MoE decode (ue4m3_f16x2 + e2m1_f16_bits + hmul2) through the real kernel, one weight row per pair:
+// The actual MoE decode (fp4_moe_scale + fp4_moe_packed_b0_b1) through the real kernel, one weight row per pair:
 // 4096 rows x K=64, activation all 1.0, so each output is exactly the decoded A16 value.
 void moe_exhaustive_decode() {
     constexpr int NROWS = 4096;
