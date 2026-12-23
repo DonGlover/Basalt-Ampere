@@ -74,8 +74,8 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         if (m_.draft_map()) {
             // no thread-block clusters (below sm_90): the same pick, probability and map without the cluster
             bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
-            bk::row_top_prob(b.logits, rows, (int) head.rows, pick, lp, stream_);
-            bk::map_ids(pick, m_.draft_map(), rows, stream_);
+            bk::sample_row_top_prob(b.logits, rows, (int) head.rows, pick, lp, stream_);
+            bk::sample_map_ids(pick, m_.draft_map(), rows, stream_);
         } else {
             bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
             bk::row_logprobs(b.logits, rows, (int) head.rows, pick, 0, lp, b.dr.lp_scr, stream_);
