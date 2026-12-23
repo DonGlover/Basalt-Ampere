@@ -37,7 +37,7 @@ constexpr int kTypeMxfp4 = 39;
 // one second card computes the prompt's pairs (prompt_peer.cpp), both cards use the FP16 fallback GEMM instead
 // (prefill/moe_mxfp8.cu).  kInt8Rows rows of the dense MLP's FP32 H are held between the two products.
 constexpr bool kPreSm89 = BASALT_CUDA_CC < 89;
-constexpr int64_t kInt8Rows = 4096;
+constexpr int64_t kInt8Rows = 8192;
 constexpr int64_t kDenseBytes = 128ll << 20;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
