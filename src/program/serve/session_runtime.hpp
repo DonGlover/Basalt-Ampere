@@ -348,7 +348,11 @@ private:
     Flow prompt_end() override;
     bool turn_checkpoint_at_last_token() const override { return true; }
     DoneCounts done_counts() override;
-    void report_request(const DoneCounts& dc) override { report_expert_counts(dc); }
+    void report_request(const DoneCounts& dc) override {
+        report_expert_counts(dc);
+        if (const std::string pr = rt_.session().take_profile_report(); !pr.empty())
+            basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
+    }
     void progress_line(const char* tag, int64_t at_pos);
 
     basalt::core::DecodeHostTiming host_timing_{};

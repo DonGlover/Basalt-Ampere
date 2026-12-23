@@ -82,7 +82,8 @@ struct DecodeGaps {
         DecodeHostTiming::mark(i);
         if (!host_on) return;
         const auto n = std::chrono::steady_clock::now();
-        if (i >= 0) hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
+        if (i >= 0 && hlast != std::chrono::steady_clock::time_point{})
+            hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
         hlast = n;
     }
 };
@@ -505,6 +506,7 @@ public:
     int64_t windows = 0;
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();
+    int64_t profile_windows() const { return prof_windows_; }
 
 private:
     struct WindowRecorder;
