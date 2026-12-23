@@ -89,11 +89,14 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows (176 rows when a second card computes below). With layer staging, up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
+  of up to 16,384 rows (176 rows when a second card computes below; 96 rows below `sm_89` with one card and MXFP4 experts). With layer staging, up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions. When the card has no room for two
   layers' staging at the minimum chunk width, the path stages one layer at a time instead of falling back to decode windows.
-  A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
+  Below `sm_89`, with one card and MXFP4 experts, a read of at most 2,048 rows waits for each layer's routing instead and
+  copies in only the off-card experts its rows route to, through one layer's staging; an expert that at most eight of the
+  layer's pairs route to stays in RAM and the CPU pool computes it while the card runs the others.
+  A final tail of up to 320 rows (or the lower limits above) with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   From `sm_89` on the MXFP8 projections are W8A8 products on the FP8 tensor cores (activations rounded to E4M3 per 32 values);
   below it each matrix is expanded to BF16 and multiplied by cuBLAS against BF16 rows; the experts are grouped by expert against their
   MXFP4 bytes (from `sm_89` on the FP8 tensor cores, below it on the int8 ones, except when a second card computes below); the DeltaProduct state is kept as the rows go. Shorter reads run

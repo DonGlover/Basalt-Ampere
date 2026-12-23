@@ -12,6 +12,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt_iq.hpp"
@@ -58,6 +59,12 @@ PromptPath::~PromptPath() {
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
+    if (ids_h_) cudaFreeHost(ids_h_);
+    cpu_wait();
+    if (lat_h_) cudaFreeHost(lat_h_);
+    if (cpu_out_) cudaFreeHost(cpu_out_);
+    if (ids_d_) cudaFree(ids_d_);
+    if (acts_) platform::free_aligned(acts_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
     const auto& peers = m_.tier()->peers();
@@ -140,6 +147,28 @@ bool PromptPath::init(std::string& err) {
         err = "cannot pin the prompt's staging";
         return false;
     }
+    // Routed-only reads: every MoE layer on the int8 products, no second card. A layer's choices and latent rows come back
+    // to the host, which picks the experts to copy in and those the CPU pool computes.
+    const auto& layers = m_.pack().experts;
+    const auto mxfp4 = [](const ExpertLayer& e) { return e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4; };
+    if (kPreSm89 && m_.tier()->peers().empty() && std::all_of(layers.begin(), layers.begin() + m_.geo().n_moe, mxfp4)) {
+        const Geometry& g = m_.geo();
+        const size_t R = kRoutedOnlyRows;
+        if (cudaHostAlloc((void**) &ids_h_, R * g.n_used * 4, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &lat_h_, R * g.n_latent * 4, cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc((void**) &ids_d_, R * g.n_used * 4) != cudaSuccess ||
+            !(acts_ = (uint8_t*) platform::alloc_aligned(R * bk::cpu::kNativeActBytes, 64))) {
+            cudaGetLastError();
+            err = "cannot allocate the short reads' buffers";
+            return false;
+        }
+        cnt_.assign((size_t) g.n_expert, 0);
+        job_of_.assign((size_t) g.n_expert, -1);
+        cpu_dst_.assign(R * g.n_used, 0);
+        quant_.assign(R, 0);
+        jobs_.reserve((size_t) g.n_expert);
+        routed_from_ = kRoutedFrom;
+    }
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
         err = "cannot open cuBLAS for the prompt path";
@@ -148,10 +177,7 @@ bool PromptPath::init(std::string& err) {
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     // The MTP layer runs on the window path. Its MXFP4 weights do not require full-layer prompt staging.
-    const auto& layers = m_.pack().experts;
-    selective_ = !m_.tier()->peer() && std::none_of(layers.begin(), layers.begin() + m_.geo().n_moe, [](const ExpertLayer& e) {
-        return e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4;
-    });
+    selective_ = !m_.tier()->peer() && std::none_of(layers.begin(), layers.begin() + m_.geo().n_moe, mxfp4);
     return open_bounce(err) && open_peer_run();
 }
 
@@ -279,9 +305,11 @@ void PromptPath::use(int s) {
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    if (!began_) {   // a fresh read tries the widest buffers and two staging layers again
+    // a fresh read, or one too long for the routed-only read before it, tries the widest buffers and its staging again
+    if (!began_ || (routed_only_ && rows > kRoutedOnlyRows)) {
         fit_ = kMaxChunk;
-        stage_layers_ = 2;
+        // a routed-only read copies a layer's experts in just before their products
+        stage_layers_ = rows <= kRoutedOnlyRows && routed_from_ > 0 ? 1 : 2;
     }
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
@@ -390,11 +418,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     cudaError_t status = alloc_all();
+    // a sort that leaves pairs out (the CPU's) leaves the tail of tok as it was: the quantize pass reads it all
+    if (status == cudaSuccess && routed_from_ > 0) status = cudaMemsetAsync(eb_.tok, 0, (size_t) rows_ * g.n_used * 4, st);
     stage_n_ = most;
     if (status == cudaSuccess && most > 0) {
         const size_t bytes = (size_t) stage_layers_ * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
         status = cudaMalloc((void**) &staging_, bytes);
-        if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, bytes, copy_);
+        if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, bytes, st);
     }
     if (status != cudaSuccess) {
         cudaGetLastError();
@@ -431,6 +461,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_);
     ram_.assign((size_t) NL, {});
+    off_k_.assign((size_t) NL, std::vector<int32_t>((size_t) NE, -1));
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     std::vector<const void*> pup, pdn;
     std::vector<uint8_t> pmap;
@@ -462,6 +493,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 continue;
             }
             if (!dev) {
+                off_k_[(size_t) l][(size_t) e] = k;
                 dev = staging_ + ((size_t) (l % stage_layers_) * stage_n_ + k) * slot;
                 Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
@@ -491,6 +523,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = "cannot write the prompt's expert tables";
         return false;
     }
+    // routed-only staging: a short read with every expert off the card in RAM (page-locked or not)
+    routed_only_ = most > 0 && rows <= kRoutedOnlyRows && pass_cap() == 1 && routed_from_ > 0;
+    for (int l = 0; routed_only_ && l < NL; ++l)
+        for (const Staged& x : ram_[(size_t) l])
+            if (!x.host) routed_only_ = false;
+    if (routed_only_) {
+        seen_.assign((size_t) stage_n_, 0);
+        ++ro_reads_;
+    }
     began_ = true;
     return true;
 }
@@ -498,6 +539,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
+    // what routed-only reads copied in and what the CPU computed, for the first reads and every hundredth
+    cpu_wait();
+    if (routed_only_ && (ro_reads_ <= 5 || ro_reads_ % 100 == 0))
+        basalt::log::info("basalt mistral5",
+                          "routed-only staging: read %llu, %.1f experts a layer copied in, %.1f computed by the CPU "
+                          "(%.1f pairs) on average",
+                          (unsigned long long) ro_reads_, ro_layers_ ? (double) ro_copies_ / (double) ro_layers_ : 0.0,
+                          ro_layers_ ? (double) ro_cpu_experts_ / (double) ro_layers_ : 0.0,
+                          ro_layers_ ? (double) ro_cpu_pairs_ / (double) ro_layers_ : 0.0);
+    routed_only_ = false;
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
     end_peer();
@@ -622,6 +673,7 @@ void PromptPath::start(cudaStream_t st) {
     start_peer();
     if (!staging_ || selective_) return;
     for (int b = 0; b < stage_layers_; ++b) cudaEventRecord(done_[b], st);   // the chunk before's last reads of the staging come first
+    if (routed_only_) return;   // each layer copies in its own experts, in experts()
     for (int l = 0; l < std::min(stage_layers_, m_.geo().n_moe); ++l) issue(l);
 }
 
@@ -815,6 +867,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const bool mx4 = layer.gu_type == kTypeMxfp4 && layer.d_type == kTypeMxfp4;
     const bool int8 = kPreSm89 && !pr_.active;
     if (mx4 && !int8) mx::quantize_tokens(lat, rows, g.n_latent, g.n_latent, xq_lat_, st);
+    if (routed_only_) return routed_experts(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % stage_layers_], 0);
     if (mx4 && int8) {
         int8_experts(l, lat, ids, rows, out, st);

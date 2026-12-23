@@ -32,6 +32,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   of 32 rows or fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
   a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
   FP32 bits; both are within 1e-6 of an FP64 reference.
+- **Short prompt reads:** below `sm_89` with one card, a read of 97 to 2,048 rows computes the off-card experts that few of
+  its rows route to on the CPU, as a decode window does, so those pairs' rows differ from the card's int8 products in rounding.
 - **Peer prompt reads:** in a prompt read with one second card without card-to-card access, the second card sums its pairs of a
   row into one weighted partial row, which takes one slot of the main card's weighted sum, so the row's latent sum is added in a
   different order from a read that stages every RAM expert on the main card and differs in the last FP32 bits.
