@@ -1,6 +1,7 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
 
+#include "basalt/kernels/e4m3.cuh"
 #include "basalt/kernels/mma_e4m3.cuh"
 #include "../kernels/cuda/mx_mma.cuh"
 #include <cuda_bf16.h>
@@ -706,21 +707,14 @@ constexpr int kB86Stage = kR86 * kB86Stride;
 constexpr int kB4_86Stage = kR86 * kB4Row;
 constexpr int kSmem86 = 2 * (kA86Stage + kB86Stage);
 
-// E4M3 -> f16, exact, branch-light (no data-dependent loop like the toolkit's pre-Ada path).
-__device__ __forceinline__ uint32_t e4m3_b_f16(uint32_t b) {
-    const uint32_t s = (b & 0x80u) << 8;
-    const uint32_t e = (b >> 3) & 0xFu;
-    const uint32_t m = b & 0x7u;
-    if (e == 0u) {
-        if (m == 0u) return s;
-        const uint32_t p = 31u - __clz(m);
-        return s | ((6u + p) << 10) | (((m << (3u - p)) & 7u) << 7);
-    }
-    if (e == 15u && m == 7u) return 0u;
-    return s | ((e + 8u) << 10) | (m << 7);
-}
-__device__ __forceinline__ uint32_t e4m3x2_f16x2(uint32_t w) {
-    return e4m3_b_f16(w & 0xFFu) | (e4m3_b_f16((w >> 8) & 0xFFu) << 16);
+// Two E4M3 codes as an f16 pair through the shared conversion (e4m3.cuh). Its two NaN codes (0x7F, 0xFF) become 480
+// and -480; here they become 0, as the CPU decoder and the old expansion did.
+__device__ __forceinline__ uint32_t e4m3x2_f16_bits(uint32_t w) {
+    const uint32_t n = w & 0xFFFFu;
+    const uint32_t nan_hi = ((n & 0x7F7Fu) + 0x0101u) & 0x8080u;   // high bit set for each NaN byte
+    const uint32_t clean = n & ~((nan_hi >> 7) * 0xFFu);
+    const __half2 h = basalt::kernels::e4m3x2_f16x2(clean);
+    return *reinterpret_cast<const uint32_t*>(&h);
 }
 // Four E2M1 codes in the low nibble of each byte of `v` as four f16 values in two packed pairs. E2M1's
 // magnitudes are 0, 0.5, 1, 1.5, 2, 3, 4 and 6, whose f16 low bytes are all zero; only the high byte needs a
@@ -865,10 +859,10 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
             const float fa0 = ue8m0_f((sfa_lo >> (KS * 8)) & 0xFFu);
             const float fa1 = ue8m0_f((sfa_hi >> (KS * 8)) & 0xFFu);
             // widen A once for all four row tiles
-            const uint32_t ah0[4] = {e4m3x2_f16x2(af[0]), e4m3x2_f16x2(af[1]),
-                                     e4m3x2_f16x2(af[0] >> 16), e4m3x2_f16x2(af[1] >> 16)};
-            const uint32_t ah1[4] = {e4m3x2_f16x2(af[2]), e4m3x2_f16x2(af[3]),
-                                     e4m3x2_f16x2(af[2] >> 16), e4m3x2_f16x2(af[3] >> 16)};
+            const uint32_t ah0[4] = {e4m3x2_f16_bits(af[0]), e4m3x2_f16_bits(af[1]),
+                                     e4m3x2_f16_bits(af[0] >> 16), e4m3x2_f16_bits(af[1] >> 16)};
+            const uint32_t ah1[4] = {e4m3x2_f16_bits(af[2]), e4m3x2_f16_bits(af[3]),
+                                     e4m3x2_f16_bits(af[2] >> 16), e4m3x2_f16_bits(af[3] >> 16)};
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 unsigned b0a, b0b, b1a, b1b;
@@ -882,8 +876,8 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
                     const uint8_t* q = bp[r] + KS * 32;
                     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
                     const uint32_t b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
-                    b0a = e4m3x2_f16x2(b0); b0b = e4m3x2_f16x2(b0 >> 16);
-                    b1a = e4m3x2_f16x2(b1); b1b = e4m3x2_f16x2(b1 >> 16);
+                    b0a = e4m3x2_f16_bits(b0); b0b = e4m3x2_f16_bits(b0 >> 16);
+                    b1a = e4m3x2_f16_bits(b1); b1b = e4m3x2_f16_bits(b1 >> 16);
                 }
                 const float fb0 = ue8m0_f((sfb0[r] >> (KS * 8)) & 0xFFu);
                 const float fb1 = ue8m0_f((sfb1[r] >> (KS * 8)) & 0xFFu);
@@ -969,8 +963,8 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
 // lane 4 adjacent values (one 32-value block's scale).
 __device__ __forceinline__ void store_bf16_4(const uint32_t codes, const uint32_t sb, uint16_t* __restrict__ out) {
     const float sc = ue8m0_f(sb);
-    const uint32_t h01 = e4m3x2_f16x2(codes);
-    const uint32_t h23 = e4m3x2_f16x2(codes >> 16);
+    const uint32_t h01 = e4m3x2_f16_bits(codes);
+    const uint32_t h23 = e4m3x2_f16_bits(codes >> 16);
     const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h01));
     const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h23));
     const __nv_bfloat162 b01 = __floats2bfloat162_rn(f01.x * sc, f01.y * sc);
