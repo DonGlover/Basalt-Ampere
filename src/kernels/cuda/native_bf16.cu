@@ -580,7 +580,7 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(r2));
         return;
     }
-    // one tile: as few rows a block as keep the launch to one wave; wider windows: the multi kernel's choice
+    // one tile: a row a block up to a block an SM, two up to two blocks an SM, else four; wider windows: the multi kernel's choice
     const int sms = sm_count();
     const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : n_out <= sms ? 1 : n_out <= 4 * sms ? 2 : 4;
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
