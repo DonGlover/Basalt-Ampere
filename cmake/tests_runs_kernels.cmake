@@ -196,6 +196,13 @@ target_include_directories(narrow_bf16_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR
 target_link_libraries(narrow_bf16_parity PRIVATE ${_gpu_runtime_target})
 basalt_gpu_test(NAME narrow_bf16_parity COMMAND narrow_bf16_parity)
 set_tests_properties(narrow_bf16_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the FP8 E4M3 codes as FP16 and FP32 (e4m3.cuh, fp4_cvt.cuh): every pair of codes against cuda_fp8.h and the host's values
+add_executable(e4m3_cvt_parity tests/kernels/e4m3_cvt_parity.cu)
+set_target_properties(e4m3_cvt_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(e4m3_cvt_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(e4m3_cvt_parity PRIVATE ${_gpu_runtime_target})
+basalt_gpu_test(NAME e4m3_cvt_parity COMMAND e4m3_cvt_parity)
+set_tests_properties(e4m3_cvt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(gqa_attn_parity
     tests/kernels/gqa_attn_parity.cpp
     tests/kernels/gqa_attn_parity_window.cpp)
