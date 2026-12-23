@@ -114,6 +114,21 @@ void PromptPath::routed_experts(int l, const float* lat, const int32_t* ids, int
     }
 }
 
+PromptPath::ReadWorkers::ReadWorkers(PromptPath& p, int rows) : p_(p) {
+    if (!p.routed_only_ || rows < kReadWorkersFrom) return;
+    bk::cpu::ExpertPool* pool = p.m_.tier()->pool();
+    if (!pool || pool->active_workers() <= kReadWorkers) return;
+    p.cpu_wait();   // a shorter read that failed may have left a batch
+    before_ = pool->active_workers();
+    pool->set_active_workers(kReadWorkers);
+}
+
+PromptPath::ReadWorkers::~ReadWorkers() {
+    if (!before_) return;
+    p_.cpu_wait();   // a read that failed may leave a batch
+    p_.m_.tier()->pool()->set_active_workers(before_);
+}
+
 void PromptPath::cpu_wait() {
     if (!cpu_pending_) return;
     cpu_fut_.wait();
