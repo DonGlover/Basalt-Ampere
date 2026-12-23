@@ -1,6 +1,6 @@
-# Basalt-Ampere (`sm_86`)
+# Basalt-Ampere (`sm_86` / `sm_80`)
 
-**Basalt-Ampere** is the community NVIDIA Ampere (`sm_86` — RTX 3090, RTX 3080, RTX A6000, etc.) fork of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`main`, rebased on upstream v0.10.0 and later), built on upstream [Basalt](https://github.com/jesdga95/basalt). It is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5** — every model family builds cleanly under `-DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=all`. It runs on an NVIDIA Ampere (`sm_86`, RTX 30-series) or Ada Lovelace GPU (`sm_89`, RTX 40-series) on Linux and Windows x64, with what does not fit in VRAM (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs.
+**Basalt-Ampere** is the community NVIDIA Ampere (`sm_86` — RTX 3090, RTX 3080, RTX A6000, etc., and `sm_80` — A100 / A30) fork of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`main`, rebased on upstream v0.10.0 and later), built on upstream [Basalt](https://github.com/jesdga95/basalt). It is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5** — every model family builds cleanly under `-DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=all` (and `-DCMAKE_CUDA_ARCHITECTURES=80` for A100/A30). It runs on an NVIDIA Ampere (`sm_86`/`sm_80`) or Ada Lovelace GPU (`sm_89`, RTX 40-series) on Linux and Windows x64, with what does not fit in VRAM (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs.
 
 Thanks to **Sudoeste** for suggesting publishing standalone `sm_86` as its own fork!
 
@@ -20,9 +20,10 @@ Measured standalone on a single NVIDIA RTX 3090 (24 GB) running **Qwen4-35B-A3B*
 | **UD-Q3_K_XL** | **Basalt-Ampere (DFlash 2)** | **162.3 t/s (+6%)** | **253.8 t/s (+34%)** | **5,547 / 6,042 t/s (+57%)** | **235.5 t/s** | **42/50** | **23.6 GB VRAM + 0.9 GB RAM** |
 
 - **Peak coding throughput:** `UD-IQ3_XXS` reaches **301 t/s** on coding prompts with DFlash 2 while staying 100% resident in 24 GB VRAM alongside 65K context and dynamic vision.
-- **Ampere (`sm_86`) notes & limitations:**
-  - Standard GGUF-converted packs (`UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_M`, `Q8_0`, etc.), NVFP4 (`fp4_dense` / `moe_fp4` via FP16 MMA), official NVFP4 `hc_fp8` packs (BF16 materialisation + `e4m3::mma_scaled`), FP8 prefill, and `mxfp8` MoE experts are all supported on `sm_86` as of `v0.10.0-ampere.1`.
-  - Hardware-only FP8/FP4/TMA/cluster fast paths remain gated to Ada/Blackwell (`sm_89+`/`sm_120+`), with software/FP16-BF16 tensor-core fallbacks on `sm_86`.
+- **Ampere (`sm_86` / `sm_80`) notes & highlights:**
+  - Standard GGUF-converted packs (`UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_M`, `Q8_0`, etc.), NVFP4 (`fp4_dense` / `moe_fp4` via FP16 MMA), official NVFP4 `hc_fp8` packs (BF16 materialisation + `e4m3::mma_scaled`), FP8 prefill, and `mxfp8` MoE experts are all supported on Ampere.
+  - **`v0.10.0-ampere.2` highlights:** loop-free FP8 E4M3 -> FP16/FP32 conversion below `sm_89` (**+17–19%** Qwen4-35B-A3B NVFP4 decode and **+20–31%** Mistral 5 Nano decode on RTX 3090), standalone **`sm_80` (A100/A30)** source-build support, full Mistral 5 Ampere prefill stack (int8 tensor-core MXFP4 experts, cuBLAS dense MXFP8, prefetched recurrence scan, tight-VRAM staging, and **+28.8%** 2× GPU host-only peer prefill), DeepSeek 4.1 Ampere fixes, and single-request `--profile` GPU stage reporting for Qwen4.
+  - Hardware-only FP8/FP4/TMA/cluster fast paths remain gated to Ada/Blackwell (`sm_89+`/`sm_120+`), with fast software/FP16/BF16/int8 tensor-core paths on Ampere.
   - For mixed Ada/Blackwell main GPU + Ampere peer tiers, build with `-DCMAKE_CUDA_ARCHITECTURES=89 -DPEER_AMPERE=ON` (also upstream in `KurrynDev13/Basalt-Ada`).
   - The **`ampere-sm86`** branch is the default branch of this repo; **`main`** stays synced to upstream `KurrynDev13/Basalt-Ada`.
 
@@ -36,7 +37,7 @@ Measured standalone on a single NVIDIA RTX 3090 (24 GB) running **Qwen4-35B-A3B*
 
 ## Requirements
 
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Ampere GPU (`sm_86`, RTX 30-series / RTX A-series) or Ada Lovelace GPU (`sm_89`, RTX 40-series) ([platforms](docs/platforms.md)).
+- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Ampere GPU (`sm_86` RTX 30-series / RTX A-series, or `sm_80` A100 / A30) or Ada Lovelace GPU (`sm_89`, RTX 40-series) ([platforms](docs/platforms.md)).
 - An NVIDIA driver of the R580 branch or newer, and the CUDA 13 toolkit (or its cuBLAS package): Basalt loads cuBLAS at run time.
 - To build: CMake 3.30+ with Ninja and GCC 13+ on Linux, or Visual Studio 2022+ with its C++ workload on Windows.
 - Enough system RAM for the experts that do not fit in VRAM.
@@ -46,18 +47,18 @@ Measured standalone on a single NVIDIA RTX 3090 (24 GB) running **Qwen4-35B-A3B*
   matching the archive (x64 or Arm64). Without it, even `basalt.exe doctor` can exit silently with `0xC0000135`.
   Current source builds link the MSVC runtime statically by default.
 
-## Quick start (Ampere `sm_86`)
+## Quick start (Ampere `sm_86` / `sm_80`)
 
-Either unpack a prebuilt archive (Linux and Windows x64) from a
-[release](https://github.com/KurrynDev13/Basalt-Ada/releases) and make the server's Python environment in its folder with
+Either unpack a prebuilt `sm_86` archive (Linux and Windows x64) from a
+[Basalt-Ampere release](https://github.com/dunkman/Basalt-Ampere/releases) and make the server's Python environment in its folder with
 [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
 ```sh
-cd basalt-ada-vX.Y.Z-linux-x64
+cd basalt-v0.10.0-ampere.2-linux-x64
 uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12+ if the machine has none
 ```
 
-Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
+Or build from source (use `-DCMAKE_CUDA_ARCHITECTURES=80` for A100/A30), which also makes `.venv` (and fetches uv when it is not installed):
 
 ```sh
 git clone https://github.com/dunkman/Basalt-Ampere && cd Basalt-Ampere
@@ -67,10 +68,10 @@ cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basa
                                         # -DBASALT_MODELS is required: all, or specific models such as -DBASALT_MODELS=qwen4exp
 ```
 
-Optional, to build only some models (or add `-DPEER_AMPERE=ON` for `sm_86` peer expert tiers):
+Optional, to build only specific models (or use `80` for `sm_80` A100/A30, or `89 -DPEER_AMPERE=ON` for an Ada main card + Ampere peer tiers):
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=qwen4exp,mistral5
 cmake --build build
 ```
 
@@ -90,7 +91,7 @@ On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
 If you serve from a config file, run `bin/basalt doctor --config basalt_config.json` with the same file.
 This checks the configured host, port and model paths. A bare `doctor` checks the default port 8080.
 
-This example uses one Ada Lovelace card. From the Basalt-Ada folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
+This example uses one Ampere card. From the Basalt-Ampere folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
 
 ```sh
 uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
@@ -182,6 +183,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 
 - **Upstream:** [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (`jesdga95`) and [contributors](https://github.com/jesdga95/basalt/graphs/contributors).
 - **Basalt-Ada contributors:** [KurrynDev13](https://github.com/KurrynDev13), [BenjaminBilbro](https://github.com/BenjaminBilbro), [briancappello](https://github.com/briancappello), [dunkman](https://github.com/dunkman), [akodoreign](https://github.com/akodoreign), [damien1141](https://github.com/damien1141), [chenwenqing550-source](https://github.com/chenwenqing550-source), [yusrmuttaqien](https://github.com/yusrmuttaqien), [raph559](https://github.com/raph559), and [BrilZliaN](https://github.com/BrilZliaN).
+- **Basalt-Ampere contributors:** [dunkman/Basalt-Ampere contributors](https://github.com/dunkman/Basalt-Ampere/graphs/contributors).
 - **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
   (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
