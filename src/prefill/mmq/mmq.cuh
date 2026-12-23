@@ -15,7 +15,7 @@
 #define MMQ_NWARPS               8
 
 typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, int * x_tile, const int kbx0, const int i_max, const int stride);
-typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
+typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max);
 typedef void (*ggml_cuda_mmq_write_back_t)(const float * __restrict__ sum, const int32_t * __restrict__ get_rows_to_sorted,
     float * __restrict__ dst, const int stride, const int i_max, const int j_max);
 
@@ -418,7 +418,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, 0);
+        vec_dot(tile_x, tile_y, sum, 0, tile_y_max_j);
 
         __syncthreads();
 
@@ -434,7 +434,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, tile_y_max_j);
 
         __syncthreads();
     }
@@ -568,8 +568,16 @@ static __global__ void mul_mat_q(
         const int slot = blockIdx.y;
         const int lane = threadIdx.x;
         const int n = nchannels_y.z;
-        const int end = lane < n ? expert_bounds[lane + 1] : 0;
-        const int expert = __popc(__ballot_sync(0xffffffff, lane < n && slot > lane + end / J));
+        // A vote over the last experts of the groups of 32, then one inside the group.
+        int group = 0;
+        if (n > warp_size) {
+            const int last = (lane + 1) * warp_size - 1;
+            const int end = last < n ? expert_bounds[last + 1] : 0;
+            group = __popc(__ballot_sync(0xffffffff, last < n && slot > last + end / J)) * warp_size;
+        }
+        const int e = group + lane;
+        const int end = e < n ? expert_bounds[e + 1] : 0;
+        const int expert = group + __popc(__ballot_sync(0xffffffff, e < n && slot > e + end / J));
         if (expert == n) return;
         const int first = expert_bounds[expert];
         const int col = slot - expert - first / J;
@@ -904,7 +912,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const bool whole = tiles_efficiency_percent >= 90;
     dim3 block_nums_stream_k(whole ? ntiles_dst : nsm, 1, 1);
     if constexpr (has_x_ptrs) {
-        if (whole && args.ids_dst && args.nsamples_y == 1 && args.nchannels_y <= warp_size) {
+        if (whole && args.ids_dst && args.nsamples_y == 1 && args.nchannels_y <= warp_size * warp_size) {
             // Reserve an extra tile per expert to cover unaligned boundaries. A single grid row means stream-k.
             const int64_t slots = args.ncols_y / J + args.nchannels_y;
             if (slots > 1 && slots <= 65535 && slots < (int64_t) ntx * ntzw) {
