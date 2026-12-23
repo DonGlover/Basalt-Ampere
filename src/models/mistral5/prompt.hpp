@@ -89,7 +89,7 @@ public:
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
-    // Routed-only staging: a read of at most kRoutedOnlyRows rows, with every expert off the card in RAM (no second card),
+    // Routed-only staging: a read of at most kRoutedOnlyRows rows, with no second card,
     // copies in only the experts off the card its rows route to, once each layer's routing is known, instead of every expert
     // off the card two layers ahead. It runs as chunks from kRoutedFrom rows: below, the few decode windows cost less than
     // lending the card's copies to a chunk.
@@ -100,7 +100,7 @@ public:
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    /// The first two MoE layers' staging copies, at a chunk's start.
+    /// The first two MoE layers' staging copies, at a chunk's start (a routed-only read copies in experts()).
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);

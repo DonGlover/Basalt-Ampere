@@ -304,12 +304,13 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+    const bool routed = routed_from_ > 0 && rows <= kRoutedOnlyRows;   // copies only the experts its rows route to
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     // a fresh read, or one too long for the routed-only read before it, tries the widest buffers and its staging again
     if (!began_ || (routed_only_ && rows > kRoutedOnlyRows)) {
         fit_ = kMaxChunk;
         // a routed-only read copies a layer's experts in just before their products
-        stage_layers_ = rows <= kRoutedOnlyRows && routed_from_ > 0 ? 1 : 2;
+        stage_layers_ = routed ? 1 : 2;
     }
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
@@ -355,8 +356,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // the room: the buffers, and the staging rings of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
-    // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
-    uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
+    // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them);
+    // a routed-only read runs a chunk a pass
+    uint64_t extra = most > 0 && !routed ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
     for (int round = 0;; ++round) {
         const uint64_t need = own + extra + (uint64_t) stage_layers_ * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
@@ -405,7 +407,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
-    if (!selective_ && most > 0 && rows > rows_) {
+    if (!selective_ && !routed && most > 0 && rows > rows_) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for prompt passes";
@@ -523,11 +525,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = "cannot write the prompt's expert tables";
         return false;
     }
-    // routed-only staging: a short read with every expert off the card in RAM (page-locked or not)
-    routed_only_ = most > 0 && rows <= kRoutedOnlyRows && pass_cap() == 1 && routed_from_ > 0;
-    for (int l = 0; routed_only_ && l < NL; ++l)
-        for (const Staged& x : ram_[(size_t) l])
-            if (!x.host) routed_only_ = false;
+    routed_only_ = most > 0 && routed;
     if (routed_only_) {
         seen_.assign((size_t) stage_n_, 0);
         ++ro_reads_;
