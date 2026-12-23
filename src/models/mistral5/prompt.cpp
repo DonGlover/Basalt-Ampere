@@ -169,10 +169,7 @@ uint64_t buffer_bytes_for(const Geometry& g, int64_t context, int rows, bool int
     sum += mx::act_bytes(R, LT);
     if (kPreSm89 && int8) {
         const int64_t Q = std::min(R, kInt8Rows) * g.n_used, F = g.n_ff_exp;
-        int device = 0;
-        cudaGetDevice(&device);
-        sum += mmq::q8_bytes(Q, LT) + mmq::q8_bytes(Q, F) +
-               mmq::Context::fixup_bytes(device);
+        sum += mmq::q8_bytes(Q, LT) + mmq::q8_bytes(Q, F);
     }
     if (kPreSm89) {
         sum += (uint64_t) (std::min<int64_t>(R, kInt8Rows) * std::max(g.n_ff, g.n_ff_exp)) * 4;   // mlp's H
@@ -218,7 +215,6 @@ cudaError_t PromptPath::alloc_all() {
             const int64_t Q = std::min(R, kInt8Rows) * g.n_used, F = g.n_ff_exp;
             xq_int8_ = a(mmq::q8_bytes(Q, LT)), xq_h_ = a(mmq::q8_bytes(Q, F));
             if (!mmq_) mmq_ = std::make_unique<mmq::Context>();
-            ok = ok && mmq_->reserve_fixup();
             if (ok) mmq::load(kTypeMxfp4, F, true), mmq::load(kTypeMxfp4, LT, true);
         }
         h_ = (float*) a((size_t) (std::min<int64_t>(R, kInt8Rows) * std::max(g.n_ff, g.n_ff_exp)) * 4);
