@@ -1,5 +1,6 @@
 // src/prefill/moe_mmq.cu - see include/basalt/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) lives in
 // src/prefill/mmq/; mmq_host.cu supplies the host symbols it references.
+#include "moe_mxfp4_i8.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -323,6 +324,14 @@ void Context::run(const Product& p, void* stream) {
         mxfp8::run(m, stream);
         return;
     }
+    if (p.type == GGML_TYPE_MXFP4 && mxfp4_fits(p)) {
+        mxfp4_run(p, stream);
+        return ck(cudaGetLastError(), "mxfp4 experts");
+    }
+    if (p.relu2_q8) {
+        basalt::log::error("basalt", "prefill mmq: a squared ReLU epilogue takes MXFP4 products of whole tiles");
+        std::exit(1);
+    }
     const ggml_type t = (ggml_type) p.type;
     const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
     // the grid always covers max_rows; opt_rows only picks the tile width
@@ -361,6 +370,7 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 
 void load(int t, int64_t w_rows, bool pointer_weights) {
     if (t == kMxfp8) return;   // mxfp8::run raises its shared memory at its first launch on a card
+    if (t == GGML_TYPE_MXFP4 && w_rows % 128 == 0) mxfp4_load();
     with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows, pointer_weights); });
 }
 

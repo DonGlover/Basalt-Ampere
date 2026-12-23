@@ -472,6 +472,108 @@ void bench(cudaStream_t s, const Gate& gate) {
                 flop / us * 1e-6);
 }
 
+// A product whose squared ReLU goes straight to activation rows (Product::relu2_q8), against the same product's plain
+// outputs squared and rounded here: experts of one row, no row, two token tiles.
+bool relu2_epilogue(cudaStream_t s) {
+    constexpr int E = 3, F = 512, C = 768, MX = GGML_TYPE_MXFP4;
+    constexpr float CAP = 16.0f;
+    const std::vector<int32_t> bounds = {0, 1, 1, 151};
+    const int R = bounds.back();
+    std::mt19937 rng(5);
+    const size_t matrix = mmq::matrix_bytes(MX, F, C), used = (size_t) R * (F / 128) * 144;
+    std::vector<uint8_t> w(E * matrix), q(used);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = (uint8_t) (i % 17 == 0 ? 118 + rng() % 6 : rng());
+    std::vector<float> x((size_t) R * C), y((size_t) R * F);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    for (float& v : x) v = nd(rng);
+    std::vector<int32_t> ids((size_t) R);
+    for (int i = 0; i < R; ++i) ids[(size_t) i] = i;
+    Dev dw(w.size()), dx(x.size() * 4), db(bounds.size() * 4), di(ids.size() * 4), dy(y.size() * 4), xq(mmq::q8_bytes(R, C)),
+        hq(mmq::q8_bytes(R, F));
+    ck(cudaMemcpy(dw.p, w.data(), w.size(), cudaMemcpyHostToDevice), "weights");
+    ck(cudaMemcpy(dx.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+    ck(cudaMemcpy(db.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "bounds");
+    ck(cudaMemcpy(di.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
+    mmq::quantize(dx.as<float>(), nullptr, xq.p, MX, C, C, R, s);
+    mmq::Context ctx;
+    mmq::Product p;
+    p.w = dw.p, p.type = MX, p.w_rows = F, p.w_cols = C, p.expert_bytes = matrix, p.n = E;
+    p.xq = xq.p, p.bounds = db.as<int32_t>(), p.ids = di.as<int32_t>(), p.total_rows = R, p.max_rows = 150;
+    p.dst = dy.as<float>(), p.ld_dst = F;
+    ctx.run(p, s);
+    p.relu2_q8 = hq.p, p.relu2_cap = CAP;
+    ctx.run(p, s);
+    ck(cudaStreamSynchronize(s), "epilogue");
+    ck(cudaMemcpy(y.data(), dy.p, y.size() * 4, cudaMemcpyDeviceToHost), "y");
+    ck(cudaMemcpy(q.data(), hq.p, used, cudaMemcpyDeviceToHost), "rows");
+    double scale_err = 0, code_err = 0;
+    bool finite = true;
+    long nonzero = 0;
+    for (int r = 0; r < R; ++r)
+        for (int g = 0; g < F / 32; ++g) {
+            double h[32], top = 0;
+            for (int j = 0; j < 32; ++j) {
+                const double u = std::max(0.0, CAP * std::tanh((double) y[(size_t) r * F + g * 32 + j] / CAP));
+                h[j] = u * u, top = std::max(top, h[j]);
+            }
+            const uint8_t* block = q.data() + ((size_t) (g / 4) * R + r) * 144;
+            float d;
+            std::memcpy(&d, block + g % 4 * 4, 4);
+            finite &= std::isfinite(d);
+            scale_err = std::max(scale_err, std::fabs(top > 0 ? d * 127.0 / top - 1.0 : (double) d));
+            for (int j = 0; j < 32; ++j) {
+                const int c = (int8_t) block[16 + g % 4 * 32 + j];
+                code_err = std::max(code_err, std::fabs(c - (top > 0 ? h[j] * 127.0 / top : 0.0)));
+                nonzero += c != 0;
+            }
+        }
+    // half a code from the rounding, the rest from the card's approximate tanh, squared
+    const bool ok = finite && scale_err < 2e-3 && code_err < 0.75 && nonzero > (long) R * F / 4;
+    std::printf("squared ReLU epilogue: scale off by at most %.2e, a code by %.3f, %ld of %d codes nonzero: %s\n", scale_err,
+                code_err, nonzero, R * F, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// The experts of a layer in two launches, the second from a row past the first token tiles: the rows of one launch.
+bool split_launch(cudaStream_t s) {
+    constexpr int E = 4, SPLIT = 2, F = 512, C = 768, MX = GGML_TYPE_MXFP4;
+    const std::vector<int32_t> bounds = {0, 150, 300, 301, 450};
+    const int R = bounds.back();
+    std::mt19937 rng(6);
+    const size_t matrix = mmq::matrix_bytes(MX, F, C);
+    std::vector<uint8_t> w(E * matrix);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = (uint8_t) (i % 17 == 0 ? 118 + rng() % 6 : rng());
+    std::vector<float> x((size_t) R * C), whole((size_t) R * F), split(whole.size());
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    for (float& v : x) v = nd(rng);
+    std::vector<int32_t> ids((size_t) R);
+    for (int i = 0; i < R; ++i) ids[(size_t) i] = i;
+    Dev dw(w.size()), dx(x.size() * 4), db(bounds.size() * 4), di(ids.size() * 4), dy(whole.size() * 4), xq(mmq::q8_bytes(R, C));
+    ck(cudaMemcpy(dw.p, w.data(), w.size(), cudaMemcpyHostToDevice), "weights");
+    ck(cudaMemcpy(dx.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+    ck(cudaMemcpy(db.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "bounds");
+    ck(cudaMemcpy(di.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
+    mmq::quantize(dx.as<float>(), nullptr, xq.p, MX, C, C, R, s);
+    mmq::Context ctx;
+    const auto run = [&](int first, int n) {
+        mmq::Product p;
+        p.w = dw.as<uint8_t>() + first * matrix, p.type = MX, p.w_rows = F, p.w_cols = C, p.expert_bytes = matrix, p.n = n;
+        p.xq = xq.p, p.bounds = db.as<int32_t>() + first, p.ids = di.as<int32_t>(), p.total_rows = R, p.max_rows = 150;
+        p.dst = dy.as<float>(), p.ld_dst = F;
+        ctx.run(p, s);
+        ck(cudaStreamSynchronize(s), "split");
+    };
+    run(0, E);
+    ck(cudaMemcpy(whole.data(), dy.p, whole.size() * 4, cudaMemcpyDeviceToHost), "whole");
+    ck(cudaMemset(dy.p, 0, whole.size() * 4), "clear");
+    run(0, SPLIT);
+    run(SPLIT, E - SPLIT);
+    ck(cudaMemcpy(split.data(), dy.p, split.size() * 4, cudaMemcpyDeviceToHost), "split rows");
+    const bool ok = std::memcmp(whole.data(), split.data(), whole.size() * 4) == 0;
+    std::printf("a layer's experts in two launches: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -499,6 +601,8 @@ int main(int argc, char** argv) {
             }
             rc |= parity(s, gate);
         }
+        rc |= !relu2_epilogue(s);
+        rc |= !split_launch(s);
         if (do_bench) bench(s, Gate(GGML_TYPE_IQ2_XXS));
         cudaStreamDestroy(s);
         return rc;

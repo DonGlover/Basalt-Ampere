@@ -147,14 +147,13 @@ private:
     ExpertBufs eb_;
     void* xq_lat_ = nullptr;
     // MXFP4 experts below sm_89 (int8_experts, when no second card computes the prompt): q8_1 rows of the latent and of
-    // H, H itself, an identity row table; H also serves the dense MLP below sm_89.
+    // H.
     void int8_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     std::unique_ptr<prefill::mmq::Context> mmq_;
     void *xq_int8_ = nullptr, *xq_h_ = nullptr;
+    // dense MXFP8 below sm_89 (dense_f16): the MLP's H, one slice of the rows and one of the expanded weights
     float* h_ = nullptr;
-    int32_t* iota_ = nullptr;
-    // dense MXFP8 below sm_89 (dense_bf16): one slice of the rows and one of the expanded weights
-    void dense_bf16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    void dense_f16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     uint16_t *dense_x_ = nullptr, *dense_w_ = nullptr;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of the layers ahead's experts off
     // the card (two when the card has room, one when it does not)

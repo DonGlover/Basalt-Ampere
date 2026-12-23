@@ -12,6 +12,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/prefill/dense_f16.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt_iq.hpp"
@@ -20,11 +21,11 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
-#include <numeric>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
+namespace d16 = basalt::prefill::dense16;
 namespace mmq = basalt::prefill::mmq;
 
 namespace {
@@ -32,8 +33,8 @@ namespace {
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39;
-// Below sm_89 the FP8 tensor cores are missing: each dense MXFP8 matrix is expanded to BF16 (exactly) into a working
-// buffer and multiplied by cuBLAS against BF16 rows.  The MXFP4 experts run through MMQ on the int8 tensor cores; when
+// Below sm_89 the FP8 tensor cores are missing: each dense MXFP8 matrix is expanded to scaled FP16 rows in a working
+// buffer and multiplied on the FP16 tensor cores (prefill/dense_f16.hpp).  The MXFP4 experts run through MMQ on the int8 tensor cores; when
 // one second card computes the prompt's pairs (prompt_peer.cpp), both cards use the FP16 fallback GEMM instead
 // (prefill/moe_mxfp8.cu).  kInt8Rows rows of the dense MLP's FP32 H are held between the two products.
 constexpr bool kPreSm89 = BASALT_CUDA_CC < 89;
@@ -167,17 +168,13 @@ uint64_t buffer_bytes_for(const Geometry& g, int64_t context, int rows, bool int
     sum += mx::act_bytes(R, LT);
     if (kPreSm89 && int8) {
         const int64_t Q = std::min(R, kInt8Rows) * g.n_used, F = g.n_ff_exp;
-        const int64_t H = std::max(Q * F, std::min<int64_t>(R, kInt8Rows) * std::max<int64_t>(g.n_ff, g.n_ff_exp));
         int device = 0;
         cudaGetDevice(&device);
-        sum += mmq::q8_bytes(Q, LT) + mmq::q8_bytes(Q, F) + (uint64_t) H * 4 + (uint64_t) Q * 4 +
+        sum += mmq::q8_bytes(Q, LT) + mmq::q8_bytes(Q, F) +
                mmq::Context::fixup_bytes(device);
     }
     if (kPreSm89) {
-        if (!int8) {
-            const int64_t H = std::min<int64_t>(R, kInt8Rows) * std::max<int64_t>(g.n_ff, g.n_ff_exp);
-            sum += (uint64_t) H * 4;
-        }
+        sum += (uint64_t) (std::min<int64_t>(R, kInt8Rows) * std::max(g.n_ff, g.n_ff_exp)) * 4;   // mlp's H
         sum += 2 * (uint64_t) kDenseBytes;
     }
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
@@ -216,23 +213,14 @@ cudaError_t PromptPath::alloc_all() {
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
     if (kPreSm89) {
-        const int64_t dense_H = std::min<int64_t>(R, kInt8Rows) * std::max<int64_t>(g.n_ff, g.n_ff_exp);
-        int64_t H = dense_H;
         if (!pr_.enabled) {
             const int64_t Q = std::min(R, kInt8Rows) * g.n_used, F = g.n_ff_exp;
-            H = std::max(Q * F, dense_H);
             xq_int8_ = a(mmq::q8_bytes(Q, LT)), xq_h_ = a(mmq::q8_bytes(Q, F));
-            iota_ = (int32_t*) a((size_t) Q * 4);
-            if (ok) {
-                std::vector<int32_t> iota((size_t) Q);
-                std::iota(iota.begin(), iota.end(), 0);
-                ok = cudaMemcpy(iota_, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
-            }
             if (!mmq_) mmq_ = std::make_unique<mmq::Context>();
             ok = ok && mmq_->reserve_fixup();
             if (ok) mmq::load(kTypeMxfp4, F, true), mmq::load(kTypeMxfp4, LT, true);
         }
-        h_ = (float*) a((size_t) H * 4);
+        h_ = (float*) a((size_t) (std::min<int64_t>(R, kInt8Rows) * std::max(g.n_ff, g.n_ff_exp)) * 4);
         dense_x_ = (uint16_t*) a((size_t) kDenseBytes), dense_w_ = (uint16_t*) a((size_t) kDenseBytes);
     }
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -264,7 +252,6 @@ void PromptPath::free_all() {
     eb_ = ExpertBufs{};
     xq_int8_ = xq_h_ = nullptr;
     h_ = nullptr;
-    iota_ = nullptr;
     pass_streams_.clear();
     pass_io_.clear();
     hold_ = false;
@@ -648,23 +635,24 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     return p;
 }
 
-// y [rows][m.rows] = x [rows][m.K] . m^T: the weights and the rows in slices that fit the two working buffers.
-void PromptPath::dense_bf16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    const int64_t K = m.K, fit = kDenseBytes / (2 * K);
-    const int64_t n_step = fit / 16 * 16;
-    for (int64_t n0 = 0; n0 < m.rows; n0 += n_step) {
-        const int64_t n = std::min(n_step, m.rows - n0);
-        mx::dequant_weights_bf16(m.w + (size_t) n0 * (K / 128) * 132, n, K, dense_w_, st);
+// y [rows][m.rows] = x [rows][m.K] . m^T: the weights and the rows in slices that fit the two working buffers, each with its
+// rows' scales behind it.
+void PromptPath::dense_f16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    const int64_t K = m.K, fit = kDenseBytes / (2 * K + 4) / 256 * 256;   // whole tiles
+    float *sw = (float*) (dense_w_ + fit * K), *sx = (float*) (dense_x_ + fit * K);
+    for (int64_t n0 = 0; n0 < m.rows; n0 += fit) {
+        const int64_t n = std::min(fit, m.rows - n0);
+        d16::scale_weights(m.w + (size_t) n0 * (K / 128) * 132, n, K, dense_w_, sw, st);
         for (int r = 0; r < rows; r += (int) fit) {
             const int part = (int) std::min<int64_t>(fit, rows - r);
-            bk::f32_to_bf16_bulk(x + (size_t) r * K, dense_x_, (int64_t) part * K, st);
-            gemm_bf16(dense_w_, n, K, dense_x_, part, y + (size_t) r * m.rows + n0, m.rows, false, st);
+            d16::scale_rows(x + (size_t) r * K, part, K, dense_x_, sx, st);
+            d16::product(dense_w_, sw, n, K, dense_x_, sx, part, y + (size_t) r * m.rows + n0, m.rows, st);
         }
     }
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    if (kPreSm89) return dense_bf16(m, x, rows, y, st);
+    if (kPreSm89) return dense_f16(m, x, rows, y, st);
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
     mx::Product p = one(m, xq_, rows);
@@ -674,12 +662,12 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
-    if (kPreSm89) {   // H in FP32 in the experts' buffer, which is free here
+    if (kPreSm89) {   // H in FP32
         for (int r = 0; r < rows; r += (int) kInt8Rows) {
             const int part = (int) std::min<int64_t>(kInt8Rows, rows - r);
-            dense_bf16(up, x + (size_t) r * up.K, part, h_, st);
+            dense_f16(up, x + (size_t) r * up.K, part, h_, st);
             relu2(h_, h_, (int64_t) part * up.rows, m_.geo().clamp, st);
-            dense_bf16(down, h_, part, y + (size_t) r * down.rows, st);
+            dense_f16(down, h_, part, y + (size_t) r * down.rows, st);
         }
         return;
     }
@@ -785,15 +773,13 @@ void PromptPath::int8_experts(int l, const float* lat, const int32_t* ids, int r
         up.w_ptrs = up_ptrs_ + (size_t) l * NE;
         up.xq = xq_int8_;
         up.bounds = eb_.bounds;
-        up.ids = iota_;
         up.total_rows = P;
         up.max_rows = n;
-        up.dst = h_;
-        up.ld_dst = F;
+        up.relu2_q8 = xq_h_;   // H goes from the product to the next one's activations and never lands in FP32
+        up.relu2_cap = g.clamp;
         mmq_->run(up, st);
-        relu2(h_, h_, (int64_t) P * F, g.clamp, st);
-        mmq::quantize(h_, nullptr, xq_h_, kTypeMxfp4, F, F, P, st);
         mmq::Product dn = up;
+        dn.relu2_q8 = nullptr;
         dn.w_rows = LT;
         dn.w_cols = F;
         dn.w_ptrs = dn_ptrs_ + (size_t) l * NE;
