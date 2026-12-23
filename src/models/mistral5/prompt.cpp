@@ -34,9 +34,10 @@ constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39;
 // Below sm_89 the FP8 tensor cores are missing: each dense MXFP8 matrix is expanded to scaled FP16 rows in a working
-// buffer and multiplied on the FP16 tensor cores (prefill/dense_f16.hpp).  The MXFP4 experts run through MMQ on the int8 tensor cores; when
-// one second card computes the prompt's pairs (prompt_peer.cpp), both cards use the FP16 fallback GEMM instead
-// (prefill/moe_mxfp8.cu).  kInt8Rows rows of the dense MLP's FP32 H are held between the two products.
+// buffer and multiplied on the FP16 tensor cores (prefill/dense_f16.hpp).  The MXFP4 experts run on the int8 tensor cores
+// (prefill/moe_mxfp4_i8.hpp, launched through mmq::Context); when one second card computes the prompt's pairs
+// (prompt_peer.cpp), both cards use the FP16 fallback GEMM instead (prefill/moe_mxfp8.cu).  kInt8Rows rows of
+// the dense MLP's FP32 H are held between the two products.
 constexpr bool kPreSm89 = BASALT_CUDA_CC < 89;
 constexpr int64_t kInt8Rows = 4096;
 constexpr int64_t kDenseBytes = 128ll << 20;

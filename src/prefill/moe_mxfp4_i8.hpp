@@ -1,4 +1,4 @@
-// src/prefill/moe_mxfp4_i8.hpp - MMQ's products of MXFP4 experts on a kernel of their own, bit for bit the same outputs.
+// src/prefill/moe_mxfp4_i8.hpp - MMQ's products of MXFP4 experts on a kernel of their own, the same sums as its whole tiles.
 #pragma once
 
 #include "basalt/prefill/moe_mmq.hpp"

@@ -611,6 +611,14 @@ int main() {
     el.blob_bytes = L.bytes;
     const size_t stride = staged_stride(el);
     v.expect(stride % 36 == 0 && stride >= L.bytes, "the staging stride steps in whole NVFP4 blocks");
+    for (int gu : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        ExpertLayer iq;
+        iq.gu_type = gu, iq.d_type = GGML_TYPE_MXFP4;
+        iq.blob_bytes = 2 * ggml_row_size((ggml_type) gu, H) * FF + ggml_row_size(GGML_TYPE_MXFP4, FF) * H;
+        const uint64_t s = staged_stride(iq);
+        v.expect(s % 8 == 0 && s % ggml_type_size((ggml_type) gu) == 0 && s % ggml_type_size(GGML_TYPE_MXFP4) == 0,
+                 "a mixed blob's staging stride keeps whole blocks and the MXFP4 kernel's 8-byte alignment");
+    }
     std::vector<Expert> ex;
     for (int b = 0; b < NB; ++b) ex.push_back(make_expert(rng));
     std::vector<uint8_t> staged(stride * NB, 0);

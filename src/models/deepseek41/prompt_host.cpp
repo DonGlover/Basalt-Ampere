@@ -19,7 +19,7 @@
 namespace basalt::models::deepseek41 {
 
 uint64_t staged_stride(const ExpertLayer& e) {
-    uint64_t unit = 1;
+    uint64_t unit = 16;   // the MXFP4 expert kernel reads 8 bytes at a time (mmq::Product::w)
     auto take = [&](int t) {
         // EXL3 / STQ-Trellis types are outside ggml's type table (ggml_type_size == 0): align to 256 bytes.
         const uint64_t bs = (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t))
