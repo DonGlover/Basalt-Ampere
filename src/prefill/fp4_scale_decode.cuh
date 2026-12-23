@@ -1,5 +1,5 @@
-// src/prefill/fp4_scale_decode.cuh - the sm_86 opt-in branchless UE4M3 scale decode for the MoE FP4 Ada fallback
-// (src/prefill/moe_fp4.cu), plus the sm_89+ hardware conversion and the exact sm_80/86 reference decode.
+// src/prefill/fp4_scale_decode.cuh - the NVFP4 weight decode of the MoE FP4 kernel below sm_89 (src/prefill/moe_fp4.cu): the
+// UE4M3 scale and the packed E2M1 codes into FP16 pairs.
 #pragma once
 
 #include <cstdint>
@@ -7,41 +7,6 @@
 #include <cuda_fp16.h>
 
 namespace basalt::prefill {
-
-// UE4M3 scale byte -> two identical FP16 lanes (sign dropped, 0x7F/0xFF NaN as 0).  On sm_86 with the experimental
-// define the exact 4-instruction branchless decode: the 7-bit code shifted into a half exponent is scale / 256 for
-// normals and subnormals alike (a half normal or subnormal), and one packed half multiply by 256 restores it exactly.
-__device__ __forceinline__ uint32_t fp4_scale_f16x2(uint32_t sb) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860 && defined(BASALT_SCALE_FAST) && BASALT_SCALE_FAST
-    unsigned a = sb & 127u;
-    a = (a == 127u) ? 0u : a;
-    unsigned h = a << 7;
-    unsigned pair = h | (h << 16);
-    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(0x5c005c00u));
-    return pair;
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint32_t d;
-    asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
-        " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(sb));
-    return d;
-#else
-    // sm_86 (and sm_80) reference: decode E4M3 (bias 7, subnormals at 2^-6) to f16 in software, sign dropped,
-    // 0x7F's NaN as 0 - the same values the hardware path above yields.
-    const uint32_t a = sb & 0x7Fu;
-    uint32_t h = 0u;
-    if (a != 0u && a != 0x7Fu) {
-        const uint32_t e = a >> 3;
-        const uint32_t m = a & 7u;
-        if (e == 0u) {
-            const uint32_t p = 31u - __clz(m);
-            h = ((6u + p) << 10) | (((m << (3u - p)) & 7u) << 7);
-        } else {
-            h = ((e + 8u) << 10) | (m << 7);
-        }
-    }
-    return h | (h << 16);
-#endif
-}
 
 // Packed half2 multiply (no FTZ: signed zeros preserved): the MoE pre-MMA weight scaling step.
 __device__ __forceinline__ uint32_t fp4_hmul2_f16x2(uint32_t a, uint32_t b) {

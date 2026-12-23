@@ -134,7 +134,6 @@ double e2m1_value(int c) {
 uint16_t expect_decode_half(int code, uint8_t sb) {
     return f32_to_f16_bits((float) (e2m1_value(code) * e4m3_value(sb)));
 }
-uint16_t expect_scale_half(uint8_t sb) { return f32_to_f16_bits((float) e4m3_value(sb)); }
 // one packed half2: lane 0 = lo_code, lane 1 = hi_code, both scaled by the scale byte (bitwise half evidence)
 uint32_t expect_packed_pair(int lo_code, int hi_code, uint8_t sb) {
     return (uint32_t) expect_decode_half(lo_code, sb) | ((uint32_t) expect_decode_half(hi_code, sb) << 16);
@@ -191,41 +190,6 @@ uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
     for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
     return h;
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Exhaustive UE4M3 scale decode: 256 scale bytes x 16 E2M1 codes, both lanes, sign dropped, NaN 0x7F/0xFF as 0
-// ---------------------------------------------------------------------------------------------------------------
-
-__global__ void decode_check_kernel(uint32_t* scale_out) {
-    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= 4096) return;
-    const int pair = (i * 251 + 17) & 4095;   // a permutation of the 256 scale bytes x 16 E2M1 codes
-    const uint32_t sb = (uint32_t) (pair & 255);
-    scale_out[i] = basalt::prefill::fp4_scale_f16x2(sb);
-}
-
-void decode_checks() {
-    Dev dscale(4096 * 4);
-    decode_check_kernel<<<16, 256>>>(dscale.as<uint32_t>());
-    sync_ck("decode_check_kernel");
-    const auto sc = down<uint32_t>(dscale, 4096);
-    int bad_scale = 0;
-    for (int i = 0; i < 4096; ++i) {
-        const int pair = (i * 251 + 17) & 4095;
-        const int sb = pair & 255;
-        const uint16_t es = expect_scale_half((uint8_t) sb);
-        const uint32_t exp_scale = (uint32_t) es | ((uint32_t) es << 16);
-        if (sc[(size_t) i] != exp_scale) {
-            if (++bad_scale <= 8)
-                fail("decode scale sb=" + std::to_string(sb) + " got=" + std::to_string(sc[(size_t) i]) +
-                     " want=" + std::to_string(exp_scale));
-        }
-    }
-    if (bad_scale) fail("decode exhaustive: scale mismatches " + std::to_string(bad_scale));
-    std::printf("  decode exhaustive 256 x 16 (scale, both lanes, sign dropped, NaN 0x7F/0xFF as 0): %s\n",
-                bad_scale ? "FAIL" : "ok");
-    dump_vec(sc);
 }
 
 // Direct probe of the production MoE pre-MMA packed weight decode (fp4_moe_packed_b0_b1, shared with ada_gemm_kernel):
@@ -1209,7 +1173,6 @@ void moe_bench() {
     run_shape("skew5", {1, 63, 128, 129, 512});
 }
 void run_checks(const char* dump_path) {
-    decode_checks();
     moe_packed_decode_checks();
     moe_exhaustive_decode();
     moe_k_checks();
