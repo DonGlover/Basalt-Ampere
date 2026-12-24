@@ -42,9 +42,9 @@ static void test_pattern_shorthands() {
     CHECK(nw && ok(nw, "\"!\"") && !ok(nw, "\"a\""));
 
     auto s = build(R"({"type":"string","pattern":"^\\s+$"})");
-    CHECK(s && ok(s, "\" \"") && !ok(s, "\"a\""));
+    CHECK(s && ok(s, "\" \"") && ok(s, "\"\u00a0\"") && !ok(s, "\"a\""));
     auto ns = build(R"({"type":"string","pattern":"^\\S+$"})");
-    CHECK(ns && ok(ns, "\"a\"") && !ok(ns, "\" \""));
+    CHECK(ns && ok(ns, "\"a\"") && !ok(ns, "\" \"") && !ok(ns, "\"\u00a0\""));
 
     // Shorthands also expand when they occur in a regex character class.
     auto class_d = build(R"({"type":"string","pattern":"^[\\d_]+$"})");

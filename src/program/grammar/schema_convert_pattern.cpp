@@ -11,7 +11,10 @@ bool regex_shorthand(char c, std::string& body, bool& negated) {
     switch (c) {
         case 'd': case 'D': body = "0-9"; return true;
         case 'w': case 'W': body = "A-Za-z0-9_"; return true;
-        case 's': case 'S': body = " \\t\\r\\n\\x0B\\x0C"; return true;
+        case 's': case 'S':
+            // ECMAScript WhiteSpace and LineTerminator code points; GBNF spells VT/FF as hex escapes.
+            body = "\\t\\n\\x0B\\x0C\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF";
+            return true;
         default: return false;
     }
 }
