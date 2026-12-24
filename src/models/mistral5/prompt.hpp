@@ -20,6 +20,9 @@
 
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+
+#include <future>
 
 namespace basalt::kernels {
 struct RouterArgs;
@@ -86,10 +89,18 @@ public:
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
+    // Routed-only staging: a read of at most kRoutedOnlyRows rows, with no second card,
+    // copies in only the experts off the card its rows route to, once each layer's routing is known, instead of every expert
+    // off the card two layers ahead. It runs as chunks from kRoutedFrom rows: below, the few decode windows cost less than
+    // lending the card's copies to a chunk.
+    static constexpr int kRoutedOnlyRows = 2048;
+    static constexpr int kRoutedFrom = 96;
+    /// The rows from which a read runs as chunks when routed-only staging is possible, else 0.
+    int routed_from() const { return routed_from_; }
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    /// The first two MoE layers' staging copies, at a chunk's start.
+    /// The first two MoE layers' staging copies, at a chunk's start (a routed-only read copies in experts()).
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
@@ -112,6 +123,9 @@ public:
     /// A second card computes its homes' pairs and part of the RAM experts' in the reads: both cards' links carry a
     /// pass's copies.
     bool peer_computes() const { return pr_.enabled; }
+    /// The CPU's share of a routed-only read (kCpuRows): after experts() and before the rows are combined, the rows the
+    /// CPU pool computed for the pairs the card left out, into `out` (row r * k + slot). Nothing when the CPU had no share.
+    void cpu_merge(float* out, cudaStream_t st);
 
 private:
     void gemm_bf16(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -243,6 +257,31 @@ private:
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    // routed-only staging, see routed_from()
+    int routed_from_ = 0;                         // kRoutedFrom where routed-only reads can run (init)
+    bool routed_only_ = false;                    // in this read
+    int32_t* ids_h_ = nullptr;                    // pinned [kRoutedOnlyRows * n_used]: a layer's choices, read back
+    std::vector<std::vector<int32_t>> off_k_;     // [moe layer][expert] its staging slot, -1 when on the card
+    std::vector<char> seen_;                      // [stage_n_] the slots already copied for the layer in hand
+    uint64_t ro_reads_ = 0, ro_copies_ = 0, ro_layers_ = 0;
+    // The CPU's share of a routed-only read: an expert off the card that at most kCpuRows of the layer's pairs route to is
+    // computed by the CPU pool from its RAM copy, as a decode window's are, while the card computes the others; the card
+    // leaves those pairs out (negative ids) and cpu_merge() lays their rows in. Experts with more rows are still copied in.
+    static constexpr int kCpuRows = basalt::kernels::cpu::MAXT;
+    void routed_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void cpu_wait();
+    float* lat_h_ = nullptr;                       // pinned [kRoutedOnlyRows][n_latent]
+    int32_t* ids_d_ = nullptr;                     // [kRoutedOnlyRows * n_used] the card's share of the choices
+    uint8_t* acts_ = nullptr;                      // [kRoutedOnlyRows][kNativeActBytes] the rows' CPU activations
+    float* cpu_out_ = nullptr;                     // pinned [cpu_out_n_][n_latent] the CPU's rows
+    size_t cpu_out_n_ = 0;
+    std::vector<int32_t> cnt_, job_of_, cpu_dst_;  // [n_expert] rows routed, [n_expert] job, [pairs] pair of a CPU row
+    std::vector<char> quant_;                      // [kRoutedOnlyRows] a row the CPU reads
+    std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_;
+    std::future<void> cpu_fut_;
+    bool cpu_pending_ = false;
+    int cpu_n_ = 0;
+    uint64_t ro_cpu_pairs_ = 0, ro_cpu_experts_ = 0;
 };
 
 }  // namespace basalt::models::mistral5
