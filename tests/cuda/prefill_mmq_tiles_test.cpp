@@ -44,6 +44,7 @@ constexpr int C = 768;     // values a weight row: three of the kernel's 256-val
 constexpr int LD = 256;    // floats from an output row to the next; a row's values are its first w_rows
 constexpr int FEW = 5;     // the experts of the stream-k launch
 constexpr int GROUP = 32;  // one warp reads the expert boundaries
+constexpr int MANY = 70;   // two votes of a warp do
 
 const ggml_type kFormats[] = {
     GGML_TYPE_Q2_0,  GGML_TYPE_Q8_0,    GGML_TYPE_Q5_0,   GGML_TYPE_Q5_1,  GGML_TYPE_Q2_K,    GGML_TYPE_Q3_K,  GGML_TYPE_Q4_K,
@@ -166,7 +167,7 @@ struct Rig {
     cudaStream_t s;
     Rig(int sms, cudaStream_t s)
         : sms(sms), rows_max(std::max(2 * 128 + 2, 128 + 3 * sms)), x((size_t) rows_max * C), x_dev(x.size() * 4),
-          xq(mmq::q8_bytes(rows_max, C)), dst((size_t) rows_max * LD * 4), bounds((size_t) (std::max(sms, GROUP) + 1) * 4),
+          xq(mmq::q8_bytes(rows_max, C)), dst((size_t) rows_max * LD * 4), bounds((size_t) (std::max(sms, MANY) + 1) * 4),
           ident((size_t) rows_max * 4), s(s) {
         std::mt19937 rng(4242);
         std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -284,7 +285,7 @@ bool format(Rig& rig, ggml_type t, bool list) {
             return false;
         }
         const int many = std::max(rig.sms, FEW);
-        const Weights w(t, W, std::max(many, GROUP), rng);
+        const Weights w(t, W, std::max(many, MANY), rng);
         mmq::load((int) t, W, true);
         rig.quantize(t);
         for (int opt = 8; opt <= 128; opt += 8) {
@@ -296,12 +297,13 @@ bool format(Rig& rig, ggml_type t, bool list) {
             rig.launch(w, cnt, opt, "an expert an SM", list, st);
         }
         // Cover both ends of a group inside a longer batch, then remove its prefix and compare the same rows.
-        for (int n : {16, GROUP}) {
+        for (int n : {16, GROUP, MANY}) {
             std::vector<int32_t> cnt((size_t) n);
             cnt[1] = 1;
             cnt[3] = 129;
             cnt[(size_t) n / 2] = 8;
             cnt.back() = 33;
+            if (n > GROUP) cnt[GROUP - 1] = 9, cnt[GROUP] = 1;   // both sides of the first vote's boundary
             rig.quantize(t);
             const uint64_t full = rig.launch(w, cnt, 8, "skewed group", list, st, 17);
             rig.quantize(t, 17);
