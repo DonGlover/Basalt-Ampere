@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -26,8 +27,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
-#include <sys/stat.h>
 
 // the shared sm_86 MoE decode header (built into the MoE product)
 #include "fp4_scale_decode.cuh"
@@ -1200,18 +1199,20 @@ void run_checks(const char* dump_path) {
             std::fprintf(stderr, "ampere_moe_fp4_test: dump %s: fclose failed\n", dump_path);
             std::exit(1);
         }
-        struct stat st {};
-        if (stat(dump_path, &st) != 0) {
-            std::fprintf(stderr, "ampere_moe_fp4_test: dump %s: stat failed\n", dump_path);
+        std::error_code ec;
+        const uint64_t disk_size = std::filesystem::file_size(dump_path, ec);
+        if (ec) {
+            std::fprintf(stderr, "ampere_moe_fp4_test: dump %s: file_size failed: %s\n", dump_path,
+                         ec.message().c_str());
             std::exit(1);
         }
-        if (st.st_size < 0 || (uint64_t) st.st_size != (uint64_t) g_dump.size()) {
-            std::fprintf(stderr, "ampere_moe_fp4_test: dump %s: on-disk size %lld != reported %zu bytes\n", dump_path,
-                         (long long) st.st_size, g_dump.size());
+        if (disk_size != (uint64_t) g_dump.size()) {
+            std::fprintf(stderr, "ampere_moe_fp4_test: dump %s: on-disk size %llu != reported %zu bytes\n", dump_path,
+                         (unsigned long long) disk_size, g_dump.size());
             std::exit(1);
         }
-        std::printf("dump: %zu bytes (on-disk stat %lld) fnv=%016llx -> %s\n", g_dump.size(), (long long) st.st_size,
-                    (unsigned long long) fnv1a(g_dump.data(), g_dump.size()), dump_path);
+        std::printf("dump: %zu bytes (on-disk size %llu) fnv=%016llx -> %s\n", g_dump.size(),
+                    (unsigned long long) disk_size, (unsigned long long) fnv1a(g_dump.data(), g_dump.size()), dump_path);
     }
 }
 
