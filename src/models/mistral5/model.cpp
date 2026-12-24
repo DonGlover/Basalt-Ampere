@@ -623,8 +623,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.profile_layer_lo = 0;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
-    // The single-card sm_86 int8 prompt kernel reads column-major W_down through mmq::Product::colmajor_w4.
-    // Peer and TP2 paths still require row-major W_down below sm_89; sm_80 keeps that fallback until validated.
+    // The int8 prompt kernel reads column-major W_down through mmq::Product::colmajor_w4.
+    // Peer and tensor-parallel paths retain row-major W_down.
     s.sparse_down = core::kCudaCC >= 89 || (core::kCudaCC == 86 && req.gpus.cards.size() == 1);
     // The final layer is the drafter. Its weights keep the pack layout.
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&

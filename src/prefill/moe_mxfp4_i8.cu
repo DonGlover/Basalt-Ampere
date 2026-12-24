@@ -64,9 +64,8 @@ __device__ __forceinline__ uint32_t values(uint32_t q) {
 }
 
 // Column-major MXFP4 W_down, produced by mxfp4_permute_down_colmajor. A group has w_rows scales followed by 32
-// columns of w_rows/2 bytes; each byte holds two rows' codes in its low and high nibbles. The sm_89 MXFP8 path has
-// the same transposition, but its shared row is 76 bytes: four scales, 64 code bytes and eight bytes of padding.
-// Here the int8 decoder reads that CM stage directly; it is not the sm_89 block-scaled MMA operand layout.
+// columns of w_rows/2 bytes; each byte holds two rows' codes in its low and high nibbles. The int8 decoder reads
+// this stage directly, independently of the block-scaled operand layout.
 struct CmRegs { uint4 a, b, sc; };
 
 __device__ __forceinline__ uint4 ld_cg_u4(const void* p) {

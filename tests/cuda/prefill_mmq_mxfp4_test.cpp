@@ -13,6 +13,7 @@
 // bitwise equal when run in a half-width chunk with the tokens at different positions.  An all-zero token stays
 // exactly 0.  Every error line reports the max absolute error and the max absolute reference next to the rms and
 // the worst-row relative error.
+// Column-major fixtures also compare plain output with an independent double-precision reference.
 // Then a microbench line: one layer at a 512-token chunk (128 experts, top 6) - gathers plus products - in us and
 // TFLOP/s.  --no-bench.  Exit 77 without a CUDA device.
 #include "basalt/prefill/moe_mmq.hpp"
@@ -603,17 +604,17 @@ bool split_launch(cudaStream_t s) {
     return ok;
 }
 
-// Row-major and column-major W_down through the same pre-sm_89 int8 kernel. Both matrices start at 8 mod 16, which is
-// the alignment Product promises; the CM loader must not assume a 16-byte base. The caller supplies shapes with several
-// row tiles/column stages and bounds crossing 127/128/129 rows, including an empty expert where useful.
-bool colmajor_parity_shape(cudaStream_t s, int R, int C, const std::vector<int32_t>& counts, int seed) {
+// Row-major and column-major W_down through the same int8 kernel. The fixtures cover both matrix alignments,
+// several row tiles/column stages, and bounds crossing 127/128/129 rows, including an empty expert where useful.
+bool colmajor_parity_shape(cudaStream_t s, int R, int C, const std::vector<int32_t>& counts, int seed, size_t offset,
+                           bool independent = false) {
     constexpr int MX = GGML_TYPE_MXFP4;
     const int E = (int) counts.size();
     std::vector<int32_t> bounds((size_t) E + 1, 0);
     for (int e = 0; e < E; ++e) bounds[(size_t) e + 1] = bounds[(size_t) e] + counts[(size_t) e];
     const int total = bounds.back(), max_rows = *std::max_element(counts.begin(), counts.end());
     std::mt19937 rng(seed);
-    const size_t matrix = mmq::matrix_bytes(MX, R, C), offset = 8, slot = matrix + 32;
+    const size_t matrix = mmq::matrix_bytes(MX, R, C), slot = matrix + 32;
     std::vector<uint8_t> hrm((size_t) E * slot, 0), hcm(hrm.size(), 0);
     for (int e = 0; e < E; ++e) {
         uint8_t* rm = hrm.data() + (size_t) e * slot + offset;
@@ -692,14 +693,76 @@ bool colmajor_parity_shape(cudaStream_t s, int R, int C, const std::vector<int32
         return ok;
     };
 
+    std::vector<float> reference;
+    if (independent) {
+        std::vector<uint8_t> xq_raw(mmq::q8_bytes(total, C));
+        ck(cudaMemcpy(xq_raw.data(), xq.p, xq_raw.size(), cudaMemcpyDeviceToHost), "reference activations");
+        const size_t act_block = 16 + 128;
+        std::vector<float> act((size_t) total * C);
+        for (int p = 0; p < total; ++p) {
+            for (int b = 0; b < C / 128; ++b) {
+                const uint8_t* block = xq_raw.data() + ((size_t) b * total + p) * act_block;
+                for (int g = 0; g < 4; ++g) {
+                    float scale;
+                    std::memcpy(&scale, block + g * 4, 4);
+                    for (int j = 0; j < 32; ++j) {
+                        const int c = b * 128 + g * 32 + j;
+                        act[(size_t) p * C + c] = (float) (int8_t) block[16 + g * 32 + j] * scale;
+                    }
+                }
+            }
+        }
+        const auto* tr = ggml_get_type_traits(GGML_TYPE_MXFP4);
+        const size_t row_bytes = (size_t) C / 32 * 17;
+        std::vector<float> w((size_t) R * C);
+        reference.assign((size_t) total * R, 0.0f);
+        for (int e = 0; e < E; ++e) {
+            for (int r = 0; r < R; ++r)
+                tr->to_float(hrm.data() + (size_t) e * slot + offset + (size_t) r * row_bytes,
+                             w.data() + (size_t) r * C, C);
+            for (int p = bounds[(size_t) e]; p < bounds[(size_t) e + 1]; ++p) {
+                for (int r = 0; r < R; ++r) {
+                    double sum = 0.0;
+                    for (int c = 0; c < C; ++c)
+                        sum += (double) w[(size_t) r * C + c] * act[(size_t) p * C + c];
+                    reference[(size_t) ids[(size_t) p] * R + r] = (float) sum;
+                }
+            }
+        }
+    }
+    auto check_reference = [&](const char* what, const std::vector<uint8_t>& got) {
+        std::vector<float> actual(got.size() / 4);
+        std::memcpy(actual.data(), got.data(), got.size());
+        double e2 = 0.0, r2 = 0.0, max_abs = 0.0;
+        bool ok = actual.size() == reference.size();
+        for (size_t i = 0; ok && i < actual.size(); ++i) {
+            if (!std::isfinite(actual[i]) || !std::isfinite(reference[i])) {
+                ok = false;
+                break;
+            }
+            const double d = (double) actual[i] - reference[i];
+            e2 += d * d;
+            r2 += (double) reference[i] * reference[i];
+            max_abs = std::max(max_abs, std::fabs(d));
+        }
+        const double rms = r2 > 0.0 ? std::sqrt(e2 / r2) : (e2 > 0.0 ? 1e30 : 0.0);
+        ok &= rms <= 2.5e-2;
+        std::printf("  %s vs double reference: max abs %.3e, rms %.3e: %s\n", what, max_abs, rms, ok ? "PASS" : "FAIL");
+        return ok;
+    };
+
     bool plain_ok = true, relu_ok = true;
+    if (independent) {
+        plain_ok &= check_reference("column-major w", run(true, false, false));
+        plain_ok &= check_reference("column-major w_ptrs", run(true, true, false));
+    }
     if (BASALT_CUDA_CC < 89) {
         const std::vector<uint8_t> rm = run(false, false, false);
         plain_ok &= check("row-major w_ptrs", rm, run(false, true, false));
         plain_ok &= check("column-major w", rm, run(true, false, false));
         plain_ok &= check("column-major w_ptrs", rm, run(true, true, false));
     } else {
-        // On sm_89+ a row-major plain product uses generic MMQ, whose reduction order is not the int8 kernel's.
+        // A row-major plain product can use a different reduction order from the int8 kernel.
         const std::vector<uint8_t> cm = run(true, false, false);
         plain_ok &= check("column-major w_ptrs", cm, run(true, true, false));
         std::printf("  row-major plain reference: skipped on sm_89+ (different MMQ kernel)\n");
@@ -714,10 +777,15 @@ bool colmajor_parity_shape(cudaStream_t s, int R, int C, const std::vector<int32
 }
 
 bool colmajor_parity(cudaStream_t s) {
-    // Sixteen row tiles with multiple row tiles per launch block, then Mistral5's gateless 768 x 4096 down shape:
-    // six row tiles, 32 column stages and run=1. The second shape also has a one-row expert and a 129-row tail.
-    bool ok = colmajor_parity_shape(s, 2048, 512, std::vector<int32_t>{1, 0, 127, 128, 129, 300}, 9182);
-    ok &= colmajor_parity_shape(s, 768, 4096, std::vector<int32_t>{1, 129}, 9183);
+    // Multiple row tiles and column stages, then a 768 x 4096 down shape.
+    bool ok = true;
+    for (const size_t offset : {size_t{0}, size_t{8}}) {
+        ok &= colmajor_parity_shape(s, 2048, 512, std::vector<int32_t>{1, 0, 127, 128, 129, 300}, 9182, offset);
+        ok &= colmajor_parity_shape(s, 768, 4096, std::vector<int32_t>{1, 129}, 9183, offset);
+    }
+    // Independent double-precision reference on a small shape with an empty expert.
+    ok &= colmajor_parity_shape(s, 128, 256, std::vector<int32_t>{1, 0, 2, 3}, 9184, 0, true);
+    ok &= colmajor_parity_shape(s, 128, 256, std::vector<int32_t>{1, 0, 2, 3}, 9184, 8, true);
     return ok;
 }
 
