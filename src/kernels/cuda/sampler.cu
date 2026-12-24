@@ -56,6 +56,7 @@
 #include "sampler_split.cuh"
 #include "sampler_sort.cuh"
 #include "sampler_wide.cuh"
+#include "sampler_compact.cuh"
 
 namespace basalt::kernels {
 
@@ -157,7 +158,8 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
 }
 
 // The pick's softmax probability, one float per row, summed as sampler_greedy_top_prob_cluster_kernel sums it: the
-// non-cluster half of sample_greedy_top_prob, for devices without thread-block clusters.
+// non-cluster half of sample_greedy_top_prob, for devices without thread-block clusters.  Keep this fork's 256-thread
+// launch distinct from the verify/upstream 1024-thread implementation so their rounding stays bitwise compatible.
 __global__ void sample_row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
                                     float* __restrict__ probs) {
     __shared__ float part[8];
@@ -197,6 +199,26 @@ void sample_map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
         basalt::log::error("basalt", "map_ids launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+namespace {
+void launched(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "%s launch: %s", what, cudaGetErrorString(e)); std::exit(1); }
+}
+}  // namespace
+
+// Upstream's verify-side entry points live here after the verify kernels were split.  Their kernels are in the
+// anonymous namespace in sampler_greedy.cuh; the fork's sample_* entry points above remain a separate implementation.
+void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
+    if (n <= 0) return;
+    map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
+    launched("map_ids");
+}
+
+void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
+    row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
+    launched("row_top_prob");
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,

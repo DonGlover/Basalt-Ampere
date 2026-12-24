@@ -29,6 +29,32 @@ __device__ __forceinline__ void mma16816(float* c, const unsigned* a, uint32_t b
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// Packed half2 multiply.  No FTZ: the operands below can be subnormal.
+__device__ __forceinline__ uint32_t hmul2_u(uint32_t a, uint32_t b) {
+    const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b));
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+// The scale operand of unpack_b0_b1: the UE4M3 value times 128 as two identical FP16 lanes.  The code shifted into a half
+// is value / 256, a normal or a subnormal; 448 * 128 is still a finite half, so the product is exact.
+__device__ __forceinline__ uint32_t ue4m3_x128(uint32_t sb) {
+    uint32_t a = sb & 127u;
+    a = a == 127u ? 0u : a << 7;   // the NaN code as 0
+    return hmul2_u(a | (a << 16), 0x78007800u);   // * 32768
+}
+
+// Four E2M1 nibbles (n0 in bits 0-3 to n3 in bits 12-15) times the sub-block's scale (ue4m3_x128):
+// b0 = half2(n0, n2) * scale, b1 = half2(n1, n3) * scale.  A code's exponent and mantissa at a half's lowest exponent bits
+// are its value / 2^14, zero and the subnormal 0.5 included; * 128 and the scale's own 128 make it whole, and every product
+// is exact.
+__device__ __forceinline__ void unpack_b0_b1(uint16_t raw16, uint32_t scale128, uint32_t& b0, uint32_t& b1) {
+    const uint32_t r = raw16 | ((uint32_t) raw16 << 8);   // n0, n1 in the low half, n2, n3 at the same bits of the high
+    const uint32_t w0 = ((r << 9) & 0x0E000E00u) | ((r << 12) & 0x80008000u);
+    const uint32_t w1 = ((r << 5) & 0x0E000E00u) | ((r << 8) & 0x80008000u);
+    b0 = hmul2_u(hmul2_u(w0, 0x58005800u), scale128);
+    b1 = hmul2_u(hmul2_u(w1, 0x58005800u), scale128);
+}
+
 __device__ __forceinline__ int swa_ada(int rr, int lb) { return rr * kAdaAStride + (lb ^ ((rr & 7) << 4)); }
 
 template<class Table>
@@ -308,7 +334,7 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                 bp[r] = blk + 4;
                 const uint32_t sc = *reinterpret_cast<const uint32_t*>(blk);
 #pragma unroll
-                for (int sb = 0; sb < 4; ++sb) s2[r][sb] = basalt::prefill::fp4_moe_scale((sc >> (sb * 8)) & 0xFFu);
+                for (int sb = 0; sb < 4; ++sb) s2[r][sb] = ue4m3_x128((sc >> (sb * 8)) & 0xFFu);
             }
 
             auto step = [&](int sb) {
@@ -321,7 +347,7 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                 for (int r = 0; r < 4; ++r) {
                     const uint16_t raw = *reinterpret_cast<const uint16_t*>(bp[r] + sb * 8 + tig * 2);
                     uint32_t b0, b1;
-                    basalt::prefill::fp4_moe_packed_b0_b1(raw, s2[r][sb], b0, b1);
+                    unpack_b0_b1(raw, s2[r][sb], b0, b1);
 #pragma unroll
                     for (int mt = 0; mt < 4; ++mt) mma16816(acc[mt][r], af[mt], b0, b1);
                 }
@@ -549,7 +575,8 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
     return n;
 }
 void run_experts(const Group& g, int i0, int n, void* stream) {
-    const int64_t kN = g.n_embd > 0 ? g.n_embd : 2560, kFF = g.ff > 0 ? g.ff : 640;
+    const int64_t kN = g.n_embd, kFF = g.ff;
+    if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1); }
     const int32_t* bh = g.bounds_host + i0;
     const int64_t r0 = bh[0];
     int64_t maxr = 0;

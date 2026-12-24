@@ -785,12 +785,21 @@ void project_bf16(const uint16_t* x, const uint16_t* w, uint16_t* y, int t, int 
     }
 }
 #endif
+template <int Pack>
 __global__ void narrow_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t rows, int64_t width,
                                    int64_t ldy) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * Pack;
     if (i >= rows * width) return;
-    const int64_t r = i / width, c = i % width;
-    dst[r * ldy + c] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
+    const int64_t j = width == ldy ? i : i + (i / width) * (ldy - width);
+    if constexpr (Pack == 4) {
+        const float4 v = *reinterpret_cast<const float4*>(src + i);
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+        *reinterpret_cast<uint2*>(dst + j) =
+            make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
+    } else {
+        dst[j] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
+    }
 }
 __global__ void swiglu_pair_f16_kernel(const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
                                        uint16_t* __restrict__ out, int64_t n) {
@@ -836,7 +845,12 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t m = std::min<int64_t>(tb, T - t0);
             f16(X + t0 * K, scratch_, nat_, m, n, K, n);
-            narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
+            uint16_t* dst = Y + t0 * ldy + r0;
+            // A slice may start inside a row. All its rows must keep the vector alignment.
+            if (n % 4 == 0 && ldy % 4 == 0 && ((uintptr_t) nat_ & 15) == 0 && ((uintptr_t) dst & 7) == 0)
+                narrow_bf16_kernel<4><<<blocks_of(m * n / 4), 256, 0, (cudaStream_t) stream_>>>(nat_, dst, m, n, ldy);
+            else
+                narrow_bf16_kernel<1><<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, dst, m, n, ldy);
         }
     }
 }
@@ -853,7 +867,7 @@ void Gemm::bf16_bf16(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t 
     for (int64_t t0 = 0; t0 < T; t0 += tb) {
         const int64_t m = std::min<int64_t>(tb, T - t0);
         product(CUDA_R_16BF, X + t0 * K, W, nat_, m, N, K, N, 0.0f, "cublasGemmEx bf16");
-        narrow_bf16_kernel<<<blocks_of(m * N), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy, m, N, ldy);
+        narrow_bf16_kernel<1><<<blocks_of(m * N), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy, m, N, ldy);
     }
 }
 
