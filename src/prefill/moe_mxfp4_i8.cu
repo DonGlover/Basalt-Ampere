@@ -17,8 +17,10 @@ constexpr int kThreads = 256, kStages = 2;
 constexpr int kRows = 128, kTokens = 128, kCols = 128;   // a block's weight rows and tokens, a stage's columns
 constexpr int kSteps = 24;                                // steps a block aims at, over one or more row tiles
 constexpr int kActBlock = 144;                            // block_q8_1_mmq: four FP32 scales, 128 codes
-constexpr int kRaw = 72;                                  // four 17-byte MXFP4 blocks from an address rounded down to 8 bytes
-constexpr int kActBytes = kTokens * kActBlock, kRawBytes = kRows * kRaw;
+constexpr int kRawRow = 72;                               // four 17-byte MXFP4 blocks from an address rounded down to 8 bytes
+constexpr int kRawCm = 76;                                // four scales, 64 code bytes and 8 bytes of padding
+constexpr int kActBytes = kTokens * kActBlock;
+constexpr int kRawRowBytes = kRows * kRawRow, kRawBytes = kRows * kRawCm;
 constexpr int kShared = kStages * (kActBytes + kRawBytes) + kRows * kCols + kRows * 4 * 4;
 
 struct ActBlock {   // mmq's block_q8_1_mmq for a format of one scale a 32 values
@@ -39,6 +41,7 @@ struct Args {
     int run;                      // the row tiles a block takes one after the other
     uint8_t* relu2;               // activation blocks for the squared ReLU of the outputs instead of dst, or null
     float cap;
+    bool colmajor;                // the down matrix uses mxfp4_permute_down_colmajor's layout
 };
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
@@ -58,6 +61,78 @@ __device__ __forceinline__ uint32_t values(uint32_t q) {
     uint32_t sign;                                                // each byte's top bit, eight times (not in __byte_perm)
     asm("prmt.b32 %0, %1, 0, 0xBA98;" : "=r"(sign) : "r"(q));
     return (pos & ~sign) | (neg & sign);
+}
+
+// Column-major MXFP4 W_down, produced by mxfp4_permute_down_colmajor. A group has w_rows scales followed by 32
+// columns of w_rows/2 bytes; each byte holds two rows' codes in its low and high nibbles. The int8 decoder reads
+// this stage directly, independently of the block-scaled operand layout.
+struct CmRegs { uint4 a, b, sc; };
+
+__device__ __forceinline__ uint4 ld_cg_u4(const void* p) {
+    uint4 r;
+    if ((reinterpret_cast<uintptr_t>(p) & 15) == 0) {
+        asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    } else {
+        // Product only promises 8-byte matrix alignment. All CM offsets are multiples of 16, so this fallback is
+        // needed precisely when the matrix itself is 8-byte but not 16-byte aligned.
+        const uint32_t* q = static_cast<const uint32_t*>(p);
+        r.x = q[0], r.y = q[1], r.z = q[2], r.w = q[3];
+    }
+    return r;
+}
+
+__device__ __forceinline__ void cm_load(CmRegs& r, const uint8_t* w, int w_rows, int kt, int row_tile) {
+    const int t = threadIdx.x, gi = t >> 6, m = (t >> 2) & 15, part = t & 3;
+    const size_t gbytes = (size_t) w_rows * 17, cstride = (size_t) w_rows / 2;
+    const size_t chunk = (size_t) row_tile * 64;   // two 64-row chunks per 128-row tile, 32 bytes per chunk/column
+    const uint8_t* col = w + (size_t) (kt * 4 + gi) * gbytes + (size_t) w_rows + chunk + (size_t) part * 16;
+    r.a = ld_cg_u4(col + (size_t) m * cstride);
+    r.b = ld_cg_u4(col + (size_t) (m + 16) * cstride);
+    if (t < 32)
+        r.sc = ld_cg_u4(w + (size_t) (kt * 4 + (t >> 3)) * gbytes + (size_t) row_tile * kRows + (size_t) (t & 7) * 16);
+}
+
+// Byte row_in_4 of the word held by lanes base_lane + {0, 1, 2, 3} * stride, gathered into one word.
+__device__ __forceinline__ uint32_t cm_xpose4(uint32_t v, int base_lane, int stride, int row_in_4) {
+    const uint32_t v0 = __shfl_sync(0xffffffffu, v, base_lane);
+    const uint32_t v1 = __shfl_sync(0xffffffffu, v, base_lane + stride);
+    const uint32_t v2 = __shfl_sync(0xffffffffu, v, base_lane + 2 * stride);
+    const uint32_t v3 = __shfl_sync(0xffffffffu, v, base_lane + 3 * stride);
+    const uint32_t sel = 0x0040u + (uint32_t) row_in_4 * 0x0011u;
+    return __byte_perm(__byte_perm(v0, v1, sel), __byte_perm(v2, v3, sel), 0x5410u);
+}
+
+// Every thread participates in the warp shuffles. bs is one 128-row CM stage with kRawCm-byte rows.
+__device__ __forceinline__ void cm_store(const CmRegs& r, uint8_t* bs) {
+    const int t = threadIdx.x, lane = t & 31;
+    const int gi = t >> 6, m = (t >> 2) & 15, mg = m >> 2, m2 = m & 3, part = t & 3;
+    const int row0 = (part >> 1) * 64 + (part & 1) * 16 + m2;
+    const int col_off = 4 + gi * 16 + mg * 4;
+    const int base_lane = lane & ~12;
+    const uint32_t A[4] = {r.a.x, r.a.y, r.a.z, r.a.w}, B[4] = {r.b.x, r.b.y, r.b.z, r.b.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t lo = (A[w] & 0x0F0F0F0Fu) | ((B[w] & 0x0F0F0F0Fu) << 4);
+        const uint32_t hi = ((A[w] >> 4) & 0x0F0F0F0Fu) | (B[w] & 0xF0F0F0F0u);
+        *reinterpret_cast<uint32_t*>(bs + (row0 + 4 * w) * kRawCm + col_off) = cm_xpose4(lo, base_lane, 4, m2);
+        *reinterpret_cast<uint32_t*>(bs + (row0 + 32 + 4 * w) * kRawCm + col_off) = cm_xpose4(hi, base_lane, 4, m2);
+    }
+    if (t < 32) {
+        const uint32_t S[4] = {r.sc.x, r.sc.y, r.sc.z, r.sc.w};
+        const int gi_s = t >> 3, blk_s = t & 7;
+#pragma unroll
+        for (int w = 0; w < 4; ++w)
+            *reinterpret_cast<uint32_t*>(bs + (blk_s * 16 + 4 * w + gi_s) * kRawCm) = cm_xpose4(S[w], blk_s, 8, gi_s);
+    }
+}
+
+__device__ __forceinline__ void store_codes(uint8_t* codes, int r, int b, const uint32_t v[4]) {
+    const int byte = b * 32;
+    *reinterpret_cast<uint4*>(codes + r * kCols + (byte ^ ((r & 7) << 4))) =
+        make_uint4(values(v[0] << 4), values(v[1] << 4), values(v[2] << 4), values(v[3] << 4));
+    *reinterpret_cast<uint4*>(codes + r * kCols + ((byte + 16) ^ ((r & 7) << 4))) =
+        make_uint4(values(v[0]), values(v[1]), values(v[2]), values(v[3]));
 }
 
 // The squared ReLU (cap tanh(v / cap), its positive part squared) of 32 rows' outputs of one token, eight a lane of four,
@@ -109,7 +184,6 @@ __global__ void __launch_bounds__(kThreads, 1) experts_kernel(const Args p) {
     // step i: columns i % steps of row tile i / steps
     const auto load = [&](int i) {
         const int st = i % kStages, k = i % steps;
-        const uint8_t* wk = w + (size_t) (tile0 + i / steps) * kRows * stride + (k * 68 & ~7);
         const uint8_t* from = p.act + (k * p.act_rows + tok0) * kActBlock;
         uint8_t* to = act + st * kActBytes;
 #pragma unroll
@@ -118,12 +192,19 @@ __global__ void __launch_bounds__(kThreads, 1) experts_kernel(const Args p) {
             if (o < tokens * kActBlock)
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(to + o)), "l"(from + o) : "memory");
         }
+        if (p.colmajor) {
+            CmRegs cm;
+            cm_load(cm, w, p.rows, k, tile0 + i / steps);
+            cm_store(cm, raw + st * kRawBytes);
+        } else {
+            const uint8_t* wk = w + (size_t) (tile0 + i / steps) * kRows * stride + (k * 68 & ~7);
 #pragma unroll
-        for (int id = 0; id < kRawBytes / 8; id += kThreads) {
-            const int r = (id + tid) / 9, c = (id + tid) % 9 * 8;
-            if (id + tid < kRawBytes / 8)
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(su(raw + st * kRawBytes + r * kRaw + c)),
-                             "l"(wk + (size_t) r * stride + c) : "memory");
+            for (int id = 0; id < kRawRowBytes / 8; id += kThreads) {
+                const int r = (id + tid) / 9, c = (id + tid) % 9 * 8;
+                if (id + tid < kRawRowBytes / 8)
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(su(raw + st * kRawBytes + r * kRawRow + c)),
+                                 "l"(wk + (size_t) r * stride + c) : "memory");
+            }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
@@ -136,20 +217,29 @@ __global__ void __launch_bounds__(kThreads, 1) experts_kernel(const Args p) {
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();   // this stage has landed, and every warp is done with the last one, which the next load overwrites
         if (i + 1 < end) load(i + 1);
-        const uint8_t *act_k = act + i % kStages * kActBytes, *raw_k = raw + i % kStages * kRawBytes + i % steps % 2 * 4;
+        const uint8_t *act_k = act + i % kStages * kActBytes;
+        const uint8_t* raw_k = raw + i % kStages * kRawBytes + (p.colmajor ? 0 : i % steps % 2 * 4);
 #pragma unroll
         for (int id = 0; id < kRows * 4; id += kThreads) {
             const int r = (id + tid) / 4, b = (id + tid) % 4;
-            const uint8_t* block = raw_k + r * kRaw + b * 17;
-            scales[b * kRows + r] = mxfp4_scale(*block);
-            const uint32_t* q = reinterpret_cast<const uint32_t*>(block + 1 - (b + 1) % 4);
-            const uint32_t q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3], q4 = b == 3 ? 0u : q[4];
-            const int shift = (b + 1) % 4 * 8;
-            const uint32_t v[4] = {__funnelshift_r(q0, q1, shift), __funnelshift_r(q1, q2, shift), __funnelshift_r(q2, q3, shift),
-                                   __funnelshift_r(q3, q4, shift)};
-            *reinterpret_cast<uint4*>(codes + at(r, b * 32)) = make_uint4(values(v[0] << 4), values(v[1] << 4), values(v[2] << 4), values(v[3] << 4));
-            *reinterpret_cast<uint4*>(codes + at(r, b * 32 + 16)) =
-                make_uint4(values(v[0]), values(v[1]), values(v[2]), values(v[3]));
+            uint32_t v[4];
+            if (p.colmajor) {
+                // CM stage: four scales followed by four contiguous 16-byte code groups. The code bytes are already
+                // packed in the row-major nibble order, so no funnel shift or scale-byte alignment is needed here.
+                const uint8_t* row = raw_k + r * kRawCm;
+                scales[b * kRows + r] = mxfp4_scale(row[b]);
+                const uint32_t* q = reinterpret_cast<const uint32_t*>(row + 4 + b * 16);
+                v[0] = q[0], v[1] = q[1], v[2] = q[2], v[3] = q[3];
+            } else {
+                const uint8_t* block = raw_k + r * kRawRow + b * 17;
+                scales[b * kRows + r] = mxfp4_scale(*block);
+                const uint32_t* q = reinterpret_cast<const uint32_t*>(block + 1 - (b + 1) % 4);
+                const uint32_t q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3], q4 = b == 3 ? 0u : q[4];
+                const int shift = (b + 1) % 4 * 8;
+                v[0] = __funnelshift_r(q0, q1, shift), v[1] = __funnelshift_r(q1, q2, shift);
+                v[2] = __funnelshift_r(q2, q3, shift), v[3] = __funnelshift_r(q3, q4, shift);
+            }
+            store_codes(codes, r, b, v);
         }
         __syncthreads();
 #pragma unroll
@@ -221,7 +311,7 @@ void mxfp4_run(const Product& p, void* stream) {
     const int run = std::max<int>(1, kSteps * kCols / (int) p.w_cols), blocks = ((int) p.w_rows / kRows + run - 1) / run;
     const Args a{reinterpret_cast<const uint8_t* const*>(p.w_ptrs), static_cast<const uint8_t*>(p.w), p.expert_bytes,
                  static_cast<const uint8_t*>(p.xq), p.bounds, p.ids, p.dst, p.ld_dst, p.total_rows, p.n, (int) p.w_rows,
-                 (int) p.w_cols, run, static_cast<uint8_t*>(p.relu2_q8), p.relu2_cap};
+                 (int) p.w_cols, run, static_cast<uint8_t*>(p.relu2_q8), p.relu2_cap, p.colmajor_w4};
     experts_kernel<<<(unsigned) ((p.total_rows / kTokens + p.n) * blocks), kThreads, kShared,
                      (cudaStream_t) stream>>>(a);
 }

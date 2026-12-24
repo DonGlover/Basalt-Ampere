@@ -299,6 +299,13 @@ Context::~Context() {
 
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
+    constexpr int64_t kMaxCmDimension = 16384;   // mxfp4_permute_down_colmajor's mask limit
+    if (p.colmajor_w4 &&
+        (p.type != GGML_TYPE_MXFP4 || !mxfp4_fits(p) || p.w_rows <= 0 || p.w_cols <= 0 ||
+         p.w_rows > kMaxCmDimension || p.w_cols > kMaxCmDimension)) {
+        basalt::log::error("basalt", "prefill mmq: column-major MXFP4 product has an unsupported type or shape");
+        std::exit(1);
+    }
     if (p.type == kMxfp8) {
         if (p.n > kMxfp8Experts) {
             basalt::log::error("basalt", "prefill mmq: %d MXFP8 matrices in one product", p.n);
@@ -324,7 +331,7 @@ void Context::run(const Product& p, void* stream) {
         return;
     }
     // from sm_89 on only the squared ReLU epilogue comes here: MMQ's tiles are faster on sm_89 (later ones not measured)
-    if (p.type == GGML_TYPE_MXFP4 && (BASALT_CUDA_CC < 89 || p.relu2_q8) && mxfp4_fits(p)) {
+    if (p.type == GGML_TYPE_MXFP4 && (p.colmajor_w4 || BASALT_CUDA_CC < 89 || p.relu2_q8) && mxfp4_fits(p)) {
         mxfp4_run(p, stream);
         return ck(cudaGetLastError(), "mxfp4 experts");
     }

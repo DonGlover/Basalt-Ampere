@@ -623,9 +623,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.profile_layer_lo = 0;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
-    // Below sm_89 the prompt path reads MXFP4 experts with the int8 kernel (row-major W_down); the column-major
-    // layout the sm_89+ plane path and the decode/CPU sparse rows share is not one it can read.
-    s.sparse_down = BASALT_CUDA_CC >= 89;
+    // The int8 prompt kernel reads column-major W_down through mmq::Product::colmajor_w4.
+    // Peer and tensor-parallel paths retain row-major W_down.
+    s.sparse_down = core::kCudaCC >= 89 || (core::kCudaCC == 86 && req.gpus.cards.size() == 1);
     // The final layer is the drafter. Its weights keep the pack layout.
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))

@@ -13,6 +13,7 @@
 // bitwise equal when run in a half-width chunk with the tokens at different positions.  An all-zero token stays
 // exactly 0.  Every error line reports the max absolute error and the max absolute reference next to the rms and
 // the worst-row relative error.
+// Column-major fixtures also compare plain output with an independent double-precision reference.
 // Then a microbench line: one layer at a 512-token chunk (128 experts, top 6) - gathers plus products - in us and
 // TFLOP/s.  --no-bench.  Exit 77 without a CUDA device.
 #include "basalt/prefill/moe_mmq.hpp"
@@ -93,6 +94,25 @@ std::vector<uint8_t> make_blob(const Gate& g, std::mt19937& rng) {
     }
     for (size_t o = g.down_off; o < g.bytes; o += 17) b[o] = (uint8_t) (118 + rng() % 6);
     return b;
+}
+
+// The canonical mxfp4_permute_down_colmajor mapping, for an independent row-major/CM parity check.
+std::vector<uint8_t> to_colmajor(const uint8_t* rm, int rows, int cols) {
+    const int groups = cols / 32;
+    std::vector<uint8_t> cm((size_t) rows * groups * 17, 0);
+    for (int cg = 0; cg < groups; ++cg) {
+        uint8_t* g = cm.data() + (size_t) cg * rows * 17;
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t* b = rm + (size_t) r * groups * 17 + (size_t) cg * 17;
+            g[r] = b[0];
+            for (int c = 0; c < 32; ++c) {
+                const unsigned code = c < 16 ? b[1 + c] & 15 : b[1 + c - 16] >> 4;
+                g[rows + (size_t) c * (rows / 2) + (r / 64) * 32 + (r % 32)] |=
+                    (uint8_t) (code << ((r % 64) < 32 ? 0 : 4));
+            }
+        }
+    }
+    return cm;
 }
 
 // MMQ's activation rounding (quantize.cu): per 32 values d = 1 / (127 / amax), q = round(x * 127 / amax)
@@ -584,6 +604,191 @@ bool split_launch(cudaStream_t s) {
     return ok;
 }
 
+// Row-major and column-major W_down through the same int8 kernel. The fixtures cover both matrix alignments,
+// several row tiles/column stages, and bounds crossing 127/128/129 rows, including an empty expert where useful.
+bool colmajor_parity_shape(cudaStream_t s, int R, int C, const std::vector<int32_t>& counts, int seed, size_t offset,
+                           bool independent = false) {
+    constexpr int MX = GGML_TYPE_MXFP4;
+    const int E = (int) counts.size();
+    std::vector<int32_t> bounds((size_t) E + 1, 0);
+    for (int e = 0; e < E; ++e) bounds[(size_t) e + 1] = bounds[(size_t) e] + counts[(size_t) e];
+    const int total = bounds.back(), max_rows = *std::max_element(counts.begin(), counts.end());
+    std::mt19937 rng(seed);
+    const size_t matrix = mmq::matrix_bytes(MX, R, C), slot = matrix + 32;
+    std::vector<uint8_t> hrm((size_t) E * slot, 0), hcm(hrm.size(), 0);
+    for (int e = 0; e < E; ++e) {
+        uint8_t* rm = hrm.data() + (size_t) e * slot + offset;
+        for (size_t i = 0; i < matrix; ++i) rm[i] = (uint8_t) rng();
+        for (size_t b = 0; b < matrix; b += 17) rm[b] = (uint8_t) (118 + rng() % 6);
+        const std::vector<uint8_t> cm = to_colmajor(rm, R, C);
+        std::memcpy(hcm.data() + (size_t) e * slot + offset, cm.data(), matrix);
+    }
+    std::vector<float> x((size_t) total * C);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float& v : x) v = nd(rng);
+    std::vector<int32_t> ids((size_t) total);
+    for (int i = 0; i < total; ++i) ids[(size_t) i] = i;
+
+    Dev dw_rm(hrm.size()), dw_cm(hcm.size()), ptr_rm((size_t) E * sizeof(void*)), ptr_cm((size_t) E * sizeof(void*)),
+        dx(x.size() * 4), db(bounds.size() * 4), di(ids.size() * 4), xq(mmq::q8_bytes(total, C)),
+        dy((size_t) total * R * 4), hq(mmq::q8_bytes(total, R));
+    ck(cudaMemcpy(dw_rm.p, hrm.data(), hrm.size(), cudaMemcpyHostToDevice), "row-major weights");
+    ck(cudaMemcpy(dw_cm.p, hcm.data(), hcm.size(), cudaMemcpyHostToDevice), "column-major weights");
+    ck(cudaMemcpy(dx.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "activations");
+    ck(cudaMemcpy(db.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "bounds");
+    ck(cudaMemcpy(di.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
+    std::vector<const uint8_t*> pr((size_t) E), pc((size_t) E);
+    for (int e = 0; e < E; ++e) {
+        pr[(size_t) e] = dw_rm.as<uint8_t>() + (size_t) e * slot + offset;
+        pc[(size_t) e] = dw_cm.as<uint8_t>() + (size_t) e * slot + offset;
+    }
+    ck(cudaMemcpy(ptr_rm.p, pr.data(), pr.size() * sizeof(void*), cudaMemcpyHostToDevice), "row-major pointers");
+    ck(cudaMemcpy(ptr_cm.p, pc.data(), pc.size() * sizeof(void*), cudaMemcpyHostToDevice), "column-major pointers");
+    mmq::quantize(dx.as<float>(), nullptr, xq.p, MX, C, C, total, s);
+    ck(cudaStreamSynchronize(s), "column-major quantize");
+
+    mmq::Context ctx;
+    mmq::Product base;
+    base.type = MX;
+    base.w_rows = R;
+    base.w_cols = C;
+    base.expert_bytes = slot;
+    base.n = E;
+    base.xq = xq.p;
+    base.bounds = db.as<int32_t>();
+    base.ids = di.as<int32_t>();
+    base.total_rows = total;
+    base.max_rows = max_rows;
+    base.ld_dst = R;
+    const size_t out_bytes = (size_t) total * R * 4, act_bytes = mmq::q8_bytes(total, R);
+    auto run = [&](bool cm, bool ptr, bool relu2) {
+        mmq::Product p = base;
+        p.colmajor_w4 = cm;
+        if (ptr)
+            p.w_ptrs = cm ? ptr_cm.as<const void*>() : ptr_rm.as<const void*>();
+        else
+            p.w = (cm ? dw_cm.as<uint8_t>() : dw_rm.as<uint8_t>()) + offset;
+        if (relu2) {
+            ck(cudaMemsetAsync(hq.p, 0xa5, act_bytes, s), "column-major relu2 clear");
+            p.relu2_q8 = hq.p;
+            p.relu2_cap = 16.0f;
+        } else {
+            ck(cudaMemsetAsync(dy.p, 0xff, out_bytes, s), "column-major output clear");
+            p.dst = dy.as<float>();
+        }
+        ctx.run(p, s);
+        ck(cudaStreamSynchronize(s), "column-major product");
+        std::vector<uint8_t> out(relu2 ? act_bytes : out_bytes);
+        ck(cudaMemcpy(out.data(), relu2 ? hq.p : dy.p, out.size(), cudaMemcpyDeviceToHost), "column-major download");
+        return out;
+    };
+    auto check = [](const char* what, const std::vector<uint8_t>& ref, const std::vector<uint8_t>& got) {
+        const bool ok = ref.size() == got.size() && std::memcmp(ref.data(), got.data(), ref.size()) == 0;
+        if (!ok) {
+            size_t i = 0;
+            while (i < ref.size() && i < got.size() && ref[i] == got[i]) ++i;
+            std::printf("  %s: DIFFERS at byte %zu (%02x vs %02x), sizes %zu/%zu\n", what, i,
+                        i < ref.size() ? ref[i] : 0, i < got.size() ? got[i] : 0, ref.size(), got.size());
+        }
+        return ok;
+    };
+
+    std::vector<float> reference;
+    if (independent) {
+        std::vector<uint8_t> xq_raw(mmq::q8_bytes(total, C));
+        ck(cudaMemcpy(xq_raw.data(), xq.p, xq_raw.size(), cudaMemcpyDeviceToHost), "reference activations");
+        const size_t act_block = 16 + 128;
+        std::vector<float> act((size_t) total * C);
+        for (int p = 0; p < total; ++p) {
+            for (int b = 0; b < C / 128; ++b) {
+                const uint8_t* block = xq_raw.data() + ((size_t) b * total + p) * act_block;
+                for (int g = 0; g < 4; ++g) {
+                    float scale;
+                    std::memcpy(&scale, block + g * 4, 4);
+                    for (int j = 0; j < 32; ++j) {
+                        const int c = b * 128 + g * 32 + j;
+                        act[(size_t) p * C + c] = (float) (int8_t) block[16 + g * 32 + j] * scale;
+                    }
+                }
+            }
+        }
+        const auto* tr = ggml_get_type_traits(GGML_TYPE_MXFP4);
+        const size_t row_bytes = (size_t) C / 32 * 17;
+        std::vector<float> w((size_t) R * C);
+        reference.assign((size_t) total * R, 0.0f);
+        for (int e = 0; e < E; ++e) {
+            for (int r = 0; r < R; ++r)
+                tr->to_float(hrm.data() + (size_t) e * slot + offset + (size_t) r * row_bytes,
+                             w.data() + (size_t) r * C, C);
+            for (int p = bounds[(size_t) e]; p < bounds[(size_t) e + 1]; ++p) {
+                for (int r = 0; r < R; ++r) {
+                    double sum = 0.0;
+                    for (int c = 0; c < C; ++c)
+                        sum += (double) w[(size_t) r * C + c] * act[(size_t) p * C + c];
+                    reference[(size_t) ids[(size_t) p] * R + r] = (float) sum;
+                }
+            }
+        }
+    }
+    auto check_reference = [&](const char* what, const std::vector<uint8_t>& got) {
+        std::vector<float> actual(got.size() / 4);
+        std::memcpy(actual.data(), got.data(), got.size());
+        double e2 = 0.0, r2 = 0.0, max_abs = 0.0;
+        bool ok = actual.size() == reference.size();
+        for (size_t i = 0; ok && i < actual.size(); ++i) {
+            if (!std::isfinite(actual[i]) || !std::isfinite(reference[i])) {
+                ok = false;
+                break;
+            }
+            const double d = (double) actual[i] - reference[i];
+            e2 += d * d;
+            r2 += (double) reference[i] * reference[i];
+            max_abs = std::max(max_abs, std::fabs(d));
+        }
+        const double rms = r2 > 0.0 ? std::sqrt(e2 / r2) : (e2 > 0.0 ? 1e30 : 0.0);
+        ok &= rms <= 2.5e-2;
+        std::printf("  %s vs double reference: max abs %.3e, rms %.3e: %s\n", what, max_abs, rms, ok ? "PASS" : "FAIL");
+        return ok;
+    };
+
+    bool plain_ok = true, relu_ok = true;
+    if (independent) {
+        plain_ok &= check_reference("column-major w", run(true, false, false));
+        plain_ok &= check_reference("column-major w_ptrs", run(true, true, false));
+    }
+    if (BASALT_CUDA_CC < 89) {
+        const std::vector<uint8_t> rm = run(false, false, false);
+        plain_ok &= check("row-major w_ptrs", rm, run(false, true, false));
+        plain_ok &= check("column-major w", rm, run(true, false, false));
+        plain_ok &= check("column-major w_ptrs", rm, run(true, true, false));
+    } else {
+        // A row-major plain product can use a different reduction order from the int8 kernel.
+        const std::vector<uint8_t> cm = run(true, false, false);
+        plain_ok &= check("column-major w_ptrs", cm, run(true, true, false));
+        std::printf("  row-major plain reference: skipped on sm_89+ (different MMQ kernel)\n");
+    }
+    const std::vector<uint8_t> rm_relu = run(false, false, true);
+    relu_ok &= check("row-major relu2 w_ptrs", rm_relu, run(false, true, true));
+    relu_ok &= check("column-major relu2 w", rm_relu, run(true, false, true));
+    relu_ok &= check("column-major relu2 w_ptrs", rm_relu, run(true, true, true));
+    std::printf("  column-major %dx%d, %d experts, %d rows: plain %s, relu2 %s\n", R, C, E, total,
+                plain_ok ? "PASS" : "FAIL", relu_ok ? "PASS" : "FAIL");
+    return plain_ok && relu_ok;
+}
+
+bool colmajor_parity(cudaStream_t s) {
+    // Multiple row tiles and column stages, then a 768 x 4096 down shape.
+    bool ok = true;
+    for (const size_t offset : {size_t{0}, size_t{8}}) {
+        ok &= colmajor_parity_shape(s, 2048, 512, std::vector<int32_t>{1, 0, 127, 128, 129, 300}, 9182, offset);
+        ok &= colmajor_parity_shape(s, 768, 4096, std::vector<int32_t>{1, 129}, 9183, offset);
+    }
+    // Independent double-precision reference on a small shape with an empty expert.
+    ok &= colmajor_parity_shape(s, 128, 256, std::vector<int32_t>{1, 0, 2, 3}, 9184, 0, true);
+    ok &= colmajor_parity_shape(s, 128, 256, std::vector<int32_t>{1, 0, 2, 3}, 9184, 8, true);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -592,8 +797,11 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
-    bool do_bench = true;
-    for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
+    bool do_bench = true, colmajor_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
+        if (std::strcmp(argv[i], "--colmajor-only") == 0) colmajor_only = true;
+    }
     try {
         if (!mmq::fits(GGML_TYPE_IQ2_XXS, 2 * FF) || !mmq::fits(GGML_TYPE_MXFP4, N)) {
             std::printf("MMQ has no IQ2_XXS / MXFP4 tile on this device\n");
@@ -602,19 +810,24 @@ int main(int argc, char** argv) {
         cudaStream_t s;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         int rc = 0;
-        // the three IQ2 gate/up formats the UD file's MXFP4 layers pair with MXFP4 down
-        for (const ggml_type gt : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
-            const Gate gate(gt);
-            if (!mmq::fits(gate.type, 2 * FF)) {   // IQ2_XXS failed above; a card without the other tiles skips them
-                std::printf("%s gate/up: MMQ has no tile on this device: skipped\n", gate.name());
-                continue;
+        if (colmajor_only) {
+            rc |= !colmajor_parity(s);
+        } else {
+            // the three IQ2 gate/up formats the UD file's MXFP4 layers pair with MXFP4 down
+            for (const ggml_type gt : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+                const Gate gate(gt);
+                if (!mmq::fits(gate.type, 2 * FF)) {   // IQ2_XXS failed above; a card without the other tiles skips them
+                    std::printf("%s gate/up: MMQ has no tile on this device: skipped\n", gate.name());
+                    continue;
+                }
+                rc |= parity(s, gate);
             }
-            rc |= parity(s, gate);
+            rc |= !relu2_epilogue(s);
+            // from sm_89 on these products run on MMQ, whose sums depend on where a launch is cut
+            if (BASALT_CUDA_CC < 89) rc |= !split_launch(s);
+            if (do_bench) bench(s, Gate(GGML_TYPE_IQ2_XXS));
+            rc |= !colmajor_parity(s);
         }
-        rc |= !relu2_epilogue(s);
-        // from sm_89 on these products run on MMQ, whose sums depend on where a launch is cut
-        if (BASALT_CUDA_CC < 89) rc |= !split_launch(s);
-        if (do_bench) bench(s, Gate(GGML_TYPE_IQ2_XXS));
         cudaStreamDestroy(s);
         return rc;
     } catch (const std::exception& ex) {

@@ -69,6 +69,9 @@ struct Product {
     /// `total_rows` quantized activation rows (row i of xq to row i) instead of dst.
     void* relu2_q8 = nullptr;
     float relu2_cap = 0.0f;
+    /// MXFP4 only: the down matrix uses mxfp4_permute_down_colmajor's layout. The int8 kernel stages and transposes it
+    /// before the same MMA path as the row-major product; other MMQ formats must not set this flag.
+    bool colmajor_w4 = false;
 };
 
 /// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.
