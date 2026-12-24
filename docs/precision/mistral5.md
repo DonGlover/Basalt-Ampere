@@ -25,7 +25,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   the shared CPU kernels. The card and the CPU sum the same product in a different order, so a greedy reply can depend on which
   experts sit where.
 - **Prompt:** from `sm_89` on the MXFP8 projections are W8A8 products on the FP8 tensor cores (activations rounded to E4M3 per
-  32 values); below it the matrices are expanded exactly to BF16 and multiplied by cuBLAS against BF16 rows, FP32 out; the experts run grouped by expert against their MXFP4 bytes: from `sm_89` on the FP8
+  32 values); below it both sides are rows of FP16 scaled by a power of two a row (the largest value of a row below one, so values more than 2^14
+  below it lose low bits), multiplied on the FP16 tensor cores with FP16 sums of 64 products that add up in FP32; the experts run grouped by expert against their MXFP4 bytes: from `sm_89` on the FP8
   block-scaled tensor cores (activations in E4M3), below it on the int8 tensor cores (activations in q8_1), except in a read
   where one second card without card-to-card access computes its pairs and half of the RAM experts' below `sm_89`: then both
   cards run their pairs on the FP16 tensor cores (the E4M3 and E2M1 values widened exactly to FP16, FP32 block scales). A read

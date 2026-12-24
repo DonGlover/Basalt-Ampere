@@ -98,7 +98,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   layer's pairs route to stays in RAM and the CPU pool computes it while the card runs the others.
   A final tail of up to 320 rows (or the lower limits above) with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   From `sm_89` on the MXFP8 projections are W8A8 products on the FP8 tensor cores (activations rounded to E4M3 per 32 values);
-  below it each matrix is expanded to BF16 and multiplied by cuBLAS against BF16 rows; the experts are grouped by expert against their
+  below it each matrix is expanded to scaled FP16 rows and multiplied on the FP16 tensor cores; the experts are grouped by expert against their
   MXFP4 bytes (from `sm_89` on the FP8 tensor cores, below it on the int8 ones, except when a second card computes below); the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows. When one second card holds expert homes and the main card reaches it only through the host, it computes its
   homes' pairs and half of each layer's page-locked RAM experts' in the reads, staging those experts over its own link, and one

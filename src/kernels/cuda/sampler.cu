@@ -158,7 +158,7 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
 
 // The pick's softmax probability, one float per row, summed as sampler_greedy_top_prob_cluster_kernel sums it: the
 // non-cluster half of sample_greedy_top_prob, for devices without thread-block clusters.
-__global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
+__global__ void sample_row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
                                     float* __restrict__ probs) {
     __shared__ float part[8];
     const int t = blockIdx.x;
@@ -176,23 +176,23 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     }
 }
 
-__global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
+__global__ void sample_map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
     const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n) ids[i] = table[ids[i]];
 }
 
-void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
+void sample_row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
     if (n_rows <= 0 || n_vocab <= 0) return;
-    row_top_prob_kernel<<<n_rows, 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
+    sample_row_top_prob_kernel<<<n_rows, 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         basalt::log::error("basalt", "row_top_prob launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
 
-void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
+void sample_map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
     if (n <= 0) return;
-    map_ids_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ids, table, n);
+    sample_map_ids_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ids, table, n);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         basalt::log::error("basalt", "map_ids launch: %s", cudaGetErrorString(e));
         std::exit(1);

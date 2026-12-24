@@ -611,6 +611,7 @@ int main() {
     el.blob_bytes = L.bytes;
     const size_t stride = staged_stride(el);
     v.expect(stride % 36 == 0 && stride >= L.bytes, "the staging stride steps in whole NVFP4 blocks");
+    dstest::test_mixed_stride(v, H, FF);
     std::vector<Expert> ex;
     for (int b = 0; b < NB; ++b) ex.push_back(make_expert(rng));
     std::vector<uint8_t> staged(stride * NB, 0);

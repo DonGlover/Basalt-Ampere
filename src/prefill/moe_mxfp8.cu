@@ -965,55 +965,11 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
     }
 }
 
-// E4M3 codes times UE8M0 block scale to BF16, for the pre-Ada cuBLAS path: one warp handles a 128-value group, each
-// lane 4 adjacent values (one 32-value block's scale).
-__device__ __forceinline__ void store_bf16_4(const uint32_t codes, const uint32_t sb, uint16_t* __restrict__ out) {
-    const float sc = ue8m0_f(sb);
-    const uint32_t h01 = e4m3x2_f16x2(codes);
-    const uint32_t h23 = e4m3x2_f16x2(codes >> 16);
-    const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h01));
-    const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h23));
-    const __nv_bfloat162 b01 = __floats2bfloat162_rn(f01.x * sc, f01.y * sc);
-    const __nv_bfloat162 b23 = __floats2bfloat162_rn(f23.x * sc, f23.y * sc);
-    *reinterpret_cast<uint2*>(out) = make_uint2(*reinterpret_cast<const uint32_t*>(&b01),
-                                                *reinterpret_cast<const uint32_t*>(&b23));
-}
-__global__ void dequant_weights_bf16_kernel(const uint8_t* __restrict__ w, int64_t rows, int64_t cols,
-                                            uint16_t* __restrict__ out) {
-    const int gpr = (int) (cols >> 7);
-    const int64_t r = blockIdx.x;
-    const int g = (int) blockIdx.y * (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
-    if (r >= rows || g >= gpr) return;
-    const int lane = threadIdx.x & 31;
-    const int blk = g << 7;
-    const uint8_t* bp = w + (size_t) r * (size_t) gpr * kBlockBytes + (size_t) g * kBlockBytes;
-    const uint32_t codes = *reinterpret_cast<const uint32_t*>(bp + 4 + (lane << 2));
-    const uint32_t scales = *reinterpret_cast<const uint32_t*>(bp);
-    const uint32_t sb = (scales >> ((lane >> 3) * 8)) & 0xFFu;
-    store_bf16_4(codes, sb, out + (size_t) r * (size_t) cols + (size_t) blk + (size_t) (lane << 2));
-}
 #endif  // BASALT_CUDA_CC < 89
 
 }  // namespace
 
 size_t act_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * (size_t) (cols >> 5); }
-
-#if BASALT_CUDA_CC < 89
-void dequant_weights_bf16(const uint8_t* w, int64_t rows, int64_t cols, uint16_t* out, void* stream) {
-    if (rows <= 0) return;
-    if (cols % 128 != 0) {
-        basalt::log::error("basalt", "prefill mxfp8: dequant_weights_bf16 cols %lld", (long long) cols);
-        std::exit(1);
-    }
-    const int gpr = (int) (cols >> 7);
-    const int threads = gpr <= 32 ? gpr * 32 : 256;
-    const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
-    dequant_weights_bf16_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(w, rows, cols, out);
-    ck("dequant_weights_bf16");
-}
-#else
-void dequant_weights_bf16(const uint8_t*, int64_t, int64_t, uint16_t*, void*) {}
-#endif
 
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
     if (n <= 0 || n > 1024) {
