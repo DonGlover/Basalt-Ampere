@@ -49,6 +49,7 @@ void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, 
 /// dst rows of the same indices (`ld_dst` floats apart, via `ids`: dst row = ids[row], an identity table works).
 /// `total_rows`: the rows of xq; `max_rows`: the most rows one expert has (the launch grid).
 struct Product {
+    /// MXFP4: every expert's matrix starts at a multiple of 8 bytes, here and through `w_ptrs`.
     const void* w = nullptr;
     int type = -1;
     int64_t w_rows = 0, w_cols = 0;
@@ -64,6 +65,10 @@ struct Product {
     int64_t opt_rows = 0;
     /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
     const void* const* w_ptrs = nullptr;
+    /// MXFP4 only: the squared ReLU of the outputs under the soft clamp `relu2_cap`, relu(cap tanh(y / cap))^2, goes to these
+    /// `total_rows` quantized activation rows (row i of xq to row i) instead of dst.
+    void* relu2_q8 = nullptr;
+    float relu2_cap = 0.0f;
 };
 
 /// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.

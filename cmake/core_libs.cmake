@@ -61,6 +61,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/qwen4exp/kernels/dec_moe_vram.cu
     src/models/qwen4exp/kernels/pk_moe.cu
     src/prefill/moe_mmq.cu
+    src/prefill/moe_mxfp4_i8.cu
     src/prefill/mmq/mmq_host.cu
     src/prefill/mmq/quantize.cu
     src/prefill/mmq/instances/mmq_q2_0.cu

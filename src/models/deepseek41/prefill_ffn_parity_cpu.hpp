@@ -1,4 +1,4 @@
-// The DeepSeek prompt's CPU experts share inputs and return a row per routed pair.
+// The DeepSeek prompt's CPU experts share inputs and return a row per routed pair, and mixed blobs are staged aligned.
 #pragma once
 
 #include "basalt/ggml/ggml.h"
@@ -76,6 +76,19 @@ inline void test_cpu_rows(Verdict& v, cudaStream_t st, int n, int ff, float limi
     }
     pool.run_split_multi_native(fmt, jobs.data(), (int) jobs.size());
     v.expect(std::memcmp(host.hrows, ref.data(), ref.size() * sizeof(float)) == 0, "CPU jobs share inputs bitwise");
+}
+
+/// IQ2 gate/up beside MXFP4 down: the staging stride of such a blob.
+inline void test_mixed_stride(Verdict& v, int n, int ff) {
+    using namespace basalt::models::deepseek41;
+    for (int gu : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        ExpertLayer iq;
+        iq.gu_type = gu, iq.d_type = GGML_TYPE_MXFP4;
+        iq.blob_bytes = 2 * ggml_row_size((ggml_type) gu, n) * ff + ggml_row_size(GGML_TYPE_MXFP4, ff) * n;
+        const uint64_t s = staged_stride(iq);
+        v.expect(s % 8 == 0 && s % ggml_type_size((ggml_type) gu) == 0 && s % ggml_type_size(GGML_TYPE_MXFP4) == 0,
+                 "a mixed blob's staging stride keeps whole blocks and the MXFP4 kernel's 8-byte alignment");
+    }
 }
 
 }  // namespace dstest
