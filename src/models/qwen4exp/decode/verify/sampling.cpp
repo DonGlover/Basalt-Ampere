@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/log.hpp"
 #include <exception>
 #include <string>
 #include <vector>
@@ -38,7 +39,10 @@ int Verifier::head_keep() const {
 void Verifier::set_head_keep(int keep) {
     // the window records the two-stage head only where it ends the model, without the head split
     const bool on = head_keep_d_ != nullptr && le_ >= g_->n_layers && (hs_rows_ == 0 || hs_two_);
-    head_screened_ = on && keep > 0;
+    // the two-stage Q6_K head has no list length: it bounds every window's far rows
+    const bool q6k = vhead_scratch_ != nullptr && head_ != nullptr && head_->loaded() && head_->type() == 14 &&
+                     le_ >= g_->n_layers && hs_rows_ == 0;
+    head_screened_ = (on && keep > 0) || q6k;
     if (!on || keep == head_keep_set_) return;
     cudaMemsetAsync(head_keep_d_, keep, 1, cs_);   // the low byte: the value is 0..64, the rest of the word is 0
     head_keep_set_ = keep;
@@ -48,38 +52,34 @@ void Verifier::set_head_keep(int keep) {
 bool Verifier::head_exact_again() const {
     if (!head_screened_) return true;
     const OnDevice on_device(device_);
-    if (head_->i8p() != nullptr) {
-        // a replayed window leaves the plane's host record at the last capture's: round it again from the head input
-        basalt::kernels::w8a8_quantize(head_mixed_, xq_, (int) g_->n_embd, last_t_, cs_);
-        basalt::kernels::i8p_head(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, xq_, last_t_, head_logits_, cs_);
-    } else
-        basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
+    const int N = (int) g_->n_embd, V = (int) n_vocab_;
+    if (head_->type() == 14 && head_->i8p() == nullptr && !basalt::kernels::q6k_vhead_supported(N, V, last_t_)) {
+        head_screened_ = false;   // a window too wide for the two-stage head ran exact
+        return true;
+    }
+    try {
+        if (head_->i8p() != nullptr) {
+            // a replayed window leaves the plane's host record at the last capture's: round it again from the head input
+            basalt::kernels::w8a8_quantize(head_mixed_, xq_, N, last_t_, cs_);
+            basalt::kernels::i8p_head(head_->i8p(), N, V, xq_, last_t_, head_logits_, cs_);
+        } else if (head_->type() == 14 && basalt::kernels::q6k_head_supported(N, last_t_))
+            basalt::kernels::q6k_head_mmvq(head_->weights(), xq_, head_logits_, N, V, last_t_, cs_);
+        else if (head_->type() == 14)
+            basalt::kernels::native_mmvq(14, head_->weights(), xq_, head_logits_, N, V, last_t_, cs_);
+        else
+            basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, N, V, last_t_, cs_);
+    } catch (const std::exception& e) {
+        basalt::log::error("basalt", "verify head: the exact pass: %s", e.what());
+        return false;
+    }
     head_screened_ = false;
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-bool Verifier::exact_head_rows(int T, std::string& err) {
-    using namespace basalt::kernels;
-    if (head_screened_) {
-        if (head_exact_again()) return true;
-        err = "verify head: the exact pass failed";
-        return false;
-    }
-    if (head_ == nullptr || !head_->loaded() || head_->type() != 14 || vhead_scratch_ == nullptr || hs_rows_ > 0 ||
-        g_ == nullptr || !q6k_vhead_supported((int) g_->n_embd, (int) n_vocab_, T))
-        return true;                         // this window's head was exact
-    const OnDevice on_device(device_);
-    const int N = (int) g_->n_embd;
-    try {
-        if (q6k_head_supported(N, T))
-            q6k_head_mmvq(head_->weights(), xq_, head_logits_, N, (int) n_vocab_, T, cs_);
-        else
-            native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, N, (int) n_vocab_, T, cs_);
-    } catch (const std::exception& e) {
-        err = std::string("verify head: ") + e.what();
-        return false;
-    }
-    return true;
+bool Verifier::exact_head_rows(std::string& err) {
+    if (head_exact_again()) return true;
+    err = "verify head: the exact pass failed";
+    return false;
 }
 
 bool Verifier::reserve_wide_sampler(std::string& err) {

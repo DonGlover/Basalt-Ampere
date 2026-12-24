@@ -48,7 +48,8 @@ struct VScratch {   // the scoring kernel's last block leaves its part zeroed fo
 
 __host__ __device__ constexpr int v_xblk(int bpr) { return bpr * (QK / Q8K); }
 __host__ __device__ constexpr int v_quads(int bpr) { return bpr * 2; }
-__host__ __device__ constexpr int v_warps(int bpr) { return v_quads(bpr) / 5; }   // 5 quads (20 groups) per warp
+__host__ __device__ constexpr int v_wquads(int bpr) { return bpr == 8 ? 4 : 5; }   // quads (of 4 groups) per warp
+__host__ __device__ constexpr int v_warps(int bpr) { return v_quads(bpr) / v_wquads(bpr); }
 __host__ __device__ inline size_t vtiles(int64_t n) { return (size_t) (n / 16); }
 __host__ __device__ inline size_t vlevels_bytes(int bpr, int64_t n) { return vtiles(n) * (size_t) v_quads(bpr) * 32 * 16; }
 
@@ -168,8 +169,8 @@ __device__ __forceinline__ void emit_vscore_max(float& vmax, int lane, int ocol,
     vmax = __int_as_float(0xff800000);
 }
 
-// Approximate logits of every row into y, persistent blocks of WARPS warps (4 for BPR=10, 8 for BPR=20);
-// warp w holds groups 20w..20w+19 of every tile (its column fragments stay in registers) and the block adds the
+// Approximate logits of every row into y, persistent blocks of WARPS warps (4 for BPR=8 and 10, 8 for BPR=20);
+// warp w holds its WQ quads' groups (4 WQ w onwards) of every tile (its column fragments stay in registers) and the block adds the
 // partial sums in warp order.  Each block flushes disjoint tile-group maxima into the histogram so even GPUs with
 // fewer than VKEEP active blocks collect >> VKEEP maxima.
 template <int BPR, int NC>
@@ -181,20 +182,21 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
                                                                           const int* __restrict__ col_from) {
     constexpr int XBLK = v_xblk(BPR);
     constexpr int VQ = v_quads(BPR);
+    constexpr int WQ = v_wquads(BPR);
     constexpr int WARPS = v_warps(BPR);
     constexpr int THREADS = WARPS * WARP;
-    static_assert(WARPS * 5 == VQ && WARPS >= 4, "five quads per warp, at least 128 threads for 8 output columns");
+    static_assert(WARPS * WQ == VQ && WARPS >= 4, "whole quads per warp, at least 128 threads for 8 output columns");
     __shared__ float4 xf[XBLK][4];   // per group and column pair: the two scales, then -1.5 x scale x sum of q
     __shared__ float red[WARPS][16][9];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int n_tiles = n_out / 16;
     int tile = blockIdx.x;
-    uint4 cw[5], cs[5];
+    uint4 cw[WQ], cs[WQ];
     if (tile < n_tiles) {
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {   // constant data: read before the wait
-            cw[j] = __ldcs(wq + ((size_t) tile * VQ + warp * 5 + j) * 32 + lane);
-            cs[j] = __ldcs(sc + ((size_t) tile * VQ + warp * 5 + j) * 8 + g);
+        for (int j = 0; j < WQ; ++j) {   // constant data: read before the wait
+            cw[j] = __ldcs(wq + ((size_t) tile * VQ + warp * WQ + j) * 32 + lane);
+            cs[j] = __ldcs(sc + ((size_t) tile * VQ + warp * WQ + j) * 8 + g);
         }
     }
     pdl_wait();
@@ -216,10 +218,10 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
         f[col & 1] = dd;
         f[2 + (col & 1)] = xs;
     }
-    uint32_t bf[20][2];
+    uint32_t bf[4 * WQ][2];
 #pragma unroll
-    for (int j = 0; j < 20; ++j) {
-        const int grp = warp * 20 + j;
+    for (int j = 0; j < 4 * WQ; ++j) {
+        const int grp = warp * 4 * WQ + j;
         if (g < NC) {
             const int* q = reinterpret_cast<const int*>(x[(size_t) g * XBLK + grp].qs);
             bf[j][0] = (uint32_t) __ldg(q + t);
@@ -235,17 +237,17 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
     float vmax = __int_as_float(0xff800000);
     for (; tile < n_tiles; tile += gridDim.x) {
         const int nt = tile + gridDim.x;
-        uint4 nw[5], ns[5];
+        uint4 nw[WQ], ns[WQ];
         if (nt < n_tiles) {
 #pragma unroll
-            for (int j = 0; j < 5; ++j) {
-                nw[j] = __ldcs(wq + ((size_t) nt * VQ + warp * 5 + j) * 32 + lane);
-                ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * 5 + j) * 8 + g);
+            for (int j = 0; j < WQ; ++j) {
+                nw[j] = __ldcs(wq + ((size_t) nt * VQ + warp * WQ + j) * 32 + lane);
+                ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * WQ + j) * 8 + g);
             }
         }
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {
+        for (int j = 0; j < WQ; ++j) {
             const uint32_t ww[4] = {cw[j].x, cw[j].y, cw[j].z, cw[j].w};
             const uint32_t ss[4] = {cs[j].x, cs[j].y, cs[j].z, cs[j].w};
 #pragma unroll
@@ -255,7 +257,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
                                        (ww[k] >> 6) & 0x03030303u};
                 int c[4];
                 mma_s8(c, a, bf[jj][0], bf[jj][1]);
-                const float4 f = xf[warp * 20 + jj][t];
+                const float4 f = xf[warp * 4 * WQ + jj][t];
                 const float2 s2 = __half22float2(*reinterpret_cast<const half2*>(&ss[k]));
                 acc[0] += s2.x * fmaf(f.x, (float) c[0], f.z);
                 acc[1] += s2.x * fmaf(f.y, (float) c[1], f.w);
@@ -277,7 +279,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
         }
         __syncthreads();
 #pragma unroll
-        for (int j = 0; j < 5; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
+        for (int j = 0; j < WQ; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
         if (++sub == chunk) {
             emit_vscore_max<NC>(vmax, lane, ocol, vs);
             sub = 0;
@@ -343,7 +345,7 @@ __device__ __forceinline__ void emit_vscore_wide_max(float (&vmax_s)[kQ6kVheadMa
     }
 }
 
-// Approximate logits for 9..kQ6kVheadMaxCols columns: reads the 2-bit proxy tiles once per block (keeping cw[5]/cs[5]
+// Approximate logits for 9..kQ6kVheadMaxCols columns: reads the 2-bit proxy tiles once per block (keeping cw/cs
 // in registers) and sweeps 8-column slabs over L2-resident x_q8_1, using the exact same grid, tile assignment, MMA
 // summation order and disjoint-chunk histogram bins as q6k_vscore_kernel<BPR, 1> so every column is bitwise width-invariant.
 template <int BPR>
@@ -355,21 +357,22 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_wide_kernel(co
                                                                               const int* __restrict__ col_from) {
     constexpr int XBLK = v_xblk(BPR);
     constexpr int VQ = v_quads(BPR);
+    constexpr int WQ = v_wquads(BPR);
     constexpr int WARPS = v_warps(BPR);
     constexpr int THREADS = WARPS * WARP;
-    static_assert(WARPS * 5 == VQ && WARPS >= 4, "five quads per warp, at least 128 threads for 8 output columns");
+    static_assert(WARPS * WQ == VQ && WARPS >= 4, "whole quads per warp, at least 128 threads for 8 output columns");
     extern __shared__ __align__(16) uint2 xf_dyn[];   // [nslabs][XBLK][4]: packed {half dd, int16 sum(q)} per col pair
     __shared__ float red[WARPS][16][9];
     __shared__ float vmax_s[kQ6kVheadMaxCols][16];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int n_tiles = n_out / 16;
     int tile = blockIdx.x;
-    uint4 cw[5], cs[5];
+    uint4 cw[WQ], cs[WQ];
     if (tile < n_tiles) {
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {   // constant data: read before the wait
-            cw[j] = __ldcs(wq + ((size_t) tile * VQ + warp * 5 + j) * 32 + lane);
-            cs[j] = __ldcs(sc + ((size_t) tile * VQ + warp * 5 + j) * 8 + g);
+        for (int j = 0; j < WQ; ++j) {   // constant data: read before the wait
+            cw[j] = __ldcs(wq + ((size_t) tile * VQ + warp * WQ + j) * 32 + lane);
+            cs[j] = __ldcs(sc + ((size_t) tile * VQ + warp * WQ + j) * 8 + g);
         }
     }
     pdl_wait();
@@ -401,23 +404,23 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_wide_kernel(co
     int sub = 0;
     for (; tile < n_tiles; tile += gridDim.x) {
         const int nt = tile + gridDim.x;
-        uint4 nw[5], ns[5];
+        uint4 nw[WQ], ns[WQ];
         if (nt < n_tiles) {
 #pragma unroll
-            for (int j = 0; j < 5; ++j) {
-                nw[j] = __ldcs(wq + ((size_t) nt * VQ + warp * 5 + j) * 32 + lane);
-                ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * 5 + j) * 8 + g);
+            for (int j = 0; j < WQ; ++j) {
+                nw[j] = __ldcs(wq + ((size_t) nt * VQ + warp * WQ + j) * 32 + lane);
+                ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * WQ + j) * 8 + g);
             }
         }
         for (int sl = 0; sl < nslabs; ++sl) {
             const int c0 = sl * 8;
             const int col_g = c0 + g;
             const bool valid_g = col_g < ncols;
-            const Q81Block* xg = valid_g ? (x + (size_t) col_g * XBLK + warp * 20) : nullptr;
-            const uint2* xf_sl = xf_dyn + ((size_t) sl * XBLK + warp * 20) * 4;
+            const Q81Block* xg = valid_g ? (x + (size_t) col_g * XBLK + warp * 4 * WQ) : nullptr;
+            const uint2* xf_sl = xf_dyn + ((size_t) sl * XBLK + warp * 4 * WQ) * 4;
             float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-            for (int j = 0; j < 5; ++j) {
+            for (int j = 0; j < WQ; ++j) {
                 const uint32_t ww[4] = {cw[j].x, cw[j].y, cw[j].z, cw[j].w};
                 const uint32_t ss[4] = {cs[j].x, cs[j].y, cs[j].z, cs[j].w};
 #pragma unroll
@@ -460,7 +463,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_wide_kernel(co
             __syncthreads();
         }
 #pragma unroll
-        for (int j = 0; j < 5; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
+        for (int j = 0; j < WQ; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
         if (++sub == chunk) {
             emit_vscore_wide_max(vmax_s, nslabs, ncols, lane, orow, ocol, vs);
             sub = 0;
@@ -717,7 +720,7 @@ void vproxy_pack_dispatch(const void* q6k_rows, int64_t n, void* proxy, cudaStre
 constexpr int vhead_bpr(int n_in) {
     if (n_in <= 0 || (n_in % QK) != 0) return 0;
     const int bpr = n_in / QK;
-    return (bpr == 10 || bpr == 20) ? bpr : 0;
+    return (bpr == 8 || bpr == 10 || bpr == 20) ? bpr : 0;
 }
 
 }  // namespace
@@ -735,7 +738,8 @@ void q6k_vproxy_pack(const void* q6k_rows, int n_in, int64_t n, void* proxy, voi
         std::exit(1);
     }
     const auto s = (cudaStream_t) stream;
-    if (bpr == 10) vproxy_pack_dispatch<10>(q6k_rows, n, proxy, s);
+    if (bpr == 8) vproxy_pack_dispatch<8>(q6k_rows, n, proxy, s);
+    else if (bpr == 10) vproxy_pack_dispatch<10>(q6k_rows, n, proxy, s);
     else vproxy_pack_dispatch<20>(q6k_rows, n, proxy, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -760,7 +764,8 @@ void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float
     }
     const auto s = (cudaStream_t) stream;
     VScratch* vs = (VScratch*) scratch;
-    if (bpr == 10) vhead_dispatch<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    if (bpr == 8) vhead_dispatch<8>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    else if (bpr == 10) vhead_dispatch<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
     else vhead_dispatch<20>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
