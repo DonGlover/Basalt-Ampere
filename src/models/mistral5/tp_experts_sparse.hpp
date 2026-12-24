@@ -1,6 +1,7 @@
 // src/models/mistral5/tp_experts_sparse.hpp - Unified col-major W_down across RAM, GPU VRAM, and prefill staging.
 #pragma once
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -22,6 +23,7 @@ namespace basalt::models::mistral5::tp_ex_sparse {
 inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const std::vector<uint64_t>& blob_bytes,
                                std::vector<core::RamAllocation>& ram, std::vector<kernels::cpu::NativeFmt>& fmt,
                                size_t& down_off_out, size_t& down_bytes_out) {
+    if (BASALT_CUDA_CC < 89) return false;   // below sm_89 the prompt expert kernel reads row-major W_down only
     if (!(kernels::cpu::cpu_avx512_ok() || kernels::cpu::cpu_avx2_ok()) || !kernels::cpu::mxfp4_sparse_down_fits(width, n_ff_exp))
         return false;
     const size_t db = (size_t) width * (size_t) (n_ff_exp / 32) * 17;   // one MXFP4 W_down [width][n_ff_exp]
