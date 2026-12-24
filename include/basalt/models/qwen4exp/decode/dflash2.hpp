@@ -267,6 +267,7 @@ private:
     bool mask_x_set_ = false;   // mask_x_ holds the bound embedding's rows (load and bind clear it)
     float* pairs_ = nullptr;    // candidate_path's pair scores
     void* hq_ = nullptr;
+    void* vhead_scr_ = nullptr;  // the two-stage Q6_K head's scratch (q6k_vhead.hpp; a head with its 2-bit copy)
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
     const uint8_t* i8_planes_ = nullptr;   // the int8 head as bit planes (NativeHead::i8p)
     const float* i8_scales_ = nullptr;
