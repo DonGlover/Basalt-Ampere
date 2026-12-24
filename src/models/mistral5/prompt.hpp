@@ -161,6 +161,22 @@ public:
     /// The CPU's share of a routed-only read (kCpuRows): after experts() and before the rows are combined, the rows the
     /// CPU pool computed for the pairs the card left out, into `out` (row r * k + slot). Nothing when the CPU had no share.
     void cpu_merge(float* out, cudaStream_t st);
+    /// While a ReadWorkers lives, a routed-only read's share of the CPU pool runs on at most kReadWorkers workers: the pool
+    /// reads its experts from the RAM the copies to the card come from, and more workers slow the copies by more than they
+    /// gain. A read of fewer than kReadWorkersFrom rows is faster with all of them.
+    static constexpr int kReadWorkers = 4;
+    static constexpr int kReadWorkersFrom = 256;
+    class ReadWorkers {
+    public:
+        ReadWorkers(PromptPath& p, int rows);
+        ~ReadWorkers();
+        ReadWorkers(const ReadWorkers&) = delete;
+        ReadWorkers& operator=(const ReadWorkers&) = delete;
+
+    private:
+        PromptPath& p_;
+        int before_ = 0;   // the pool's active workers outside the read, 0 when the read leaves them
+    };
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);

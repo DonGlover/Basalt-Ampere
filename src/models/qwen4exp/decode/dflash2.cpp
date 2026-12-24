@@ -14,6 +14,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
@@ -90,9 +91,12 @@ int Dflash2Drafter::tap_slot(int64_t l) const {
     return -1;
 }
 
-// the native head's logits for `rows` quantized rows: a Q8_0 head held as bit planes is read by its own kernel
+// the native head's logits for `rows` quantized rows: a Q8_0 head held as bit planes is read by its own kernel, a Q6_K head
+// with a 2-bit copy as the verify window reads it (at least the 64 best rows exact, the candidates among them)
 void Dflash2Drafter::head_logits(const void* x_q8_1, int rows, cudaStream_t s) {
-    if (head_->planes())
+    if (vhead_scr_ != nullptr)
+        kernels::q6k_vhead(head_->vproxy(), head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, vhead_scr_, s);
+    else if (head_->planes())
         kernels::q80p_mmvq(head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
     else
         kernels::native_mmvq(head_->type(), head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
@@ -102,7 +106,8 @@ uint64_t Dflash2Drafter::bind_bytes(const Dflash2Config& c, const FileRange& voc
                                     const NativeHead::Form& head, int64_t n_vocab) {
     if (head.i8 && n_embd == kernels::head_topk::kHidden && c.top_k <= kernels::head_topk::kTop)
         return Dflash2VocabMap::plan_bytes(vocab, n_vocab, c.top_k, c.block * std::min(std::max(sessions, 1), kBatchSlots));
-    return (uint64_t) c.block * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(c.block, (int) n_vocab) * 4;
+    return (uint64_t) c.block * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(c.block, (int) n_vocab) * 4 +
+           (head.vproxy_bytes > 0 ? kernels::q6k_vhead_scratch_bytes() : 0);
 }
 
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
@@ -134,6 +139,12 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     if (vocab_.held) { err = "dflash2: --draft-vocab: this head scores the whole vocabulary"; return false; }
     logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
     lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
+    vhead_scr_ = nullptr;
+    if (head->vproxy() != nullptr) {
+        vhead_scr_ = dev(kernels::q6k_vhead_scratch_bytes(), ok);
+        ok = ok && cudaMemset(vhead_scr_, 0, kernels::q6k_vhead_scratch_bytes()) == cudaSuccess &&
+             cudaStreamSynchronize(nullptr) == cudaSuccess;   // the head runs on a stream that does not order against this one
+    }
     if (!ok) { err = "dflash2: out of device memory for the head's rows"; return false; }
     return true;
 }

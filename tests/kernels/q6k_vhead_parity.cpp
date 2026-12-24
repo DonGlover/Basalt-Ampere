@@ -1,5 +1,5 @@
 // tests/kernels/q6k_vhead_parity.cpp - the shared two-stage Q6_K verify head (q6k_vhead) against native_mmvq(14) and a
-// CPU reference, for n_in 2560 or 5120, on random Q6_K rows scaled to a head's logit spread and quantized random
+// CPU reference, for n_in 2048, 2560 or 5120, on random Q6_K rows scaled to a head's logit spread and quantized random
 // columns, 1..64 columns:
 //   - the copy: a CPU fit of the dequantized rows gives the same levels and scales (a few boundary levels may differ
 //     under fast math);

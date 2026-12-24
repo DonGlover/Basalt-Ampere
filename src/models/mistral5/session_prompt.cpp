@@ -37,6 +37,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const int R = prompt_->chunk_rows();
     const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);   // (a window-sized tail uses the window kernels)
     rows = std::min(rows, S * R);
+    const PromptPath::ReadWorkers workers(*prompt_, rows);
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
