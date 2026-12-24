@@ -10,7 +10,7 @@
 
 Thanks to **Sudoeste** for suggesting publishing standalone `sm_86` as its own fork!
 
-<p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
+<p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
 
 Ampere (`sm_86`) issues and benchmarks: [dunkman/Basalt-Ampere Issues](https://github.com/dunkman/Basalt-Ampere/issues) · [Ampere Benchmarks](docs/ampere-benchmarks.md). Ada (`sm_89`) fork: [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). Upstream project: [basaltllm.com](https://basaltllm.com) and [Discord](https://discord.gg/HMakYWw9G6).
 
