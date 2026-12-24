@@ -303,6 +303,7 @@ bool format(Rig& rig, ggml_type t, bool list) {
             cnt[3] = 129;
             cnt[(size_t) n / 2] = 8;
             cnt.back() = 33;
+            if (n > GROUP) cnt[GROUP - 1] = 9, cnt[GROUP] = 1;   // both sides of the first vote's boundary
             rig.quantize(t);
             const uint64_t full = rig.launch(w, cnt, 8, "skewed group", list, st, 17);
             rig.quantize(t, 17);
