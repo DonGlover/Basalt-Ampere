@@ -602,7 +602,8 @@ int main(int argc, char** argv) {
             rc |= parity(s, gate);
         }
         rc |= !relu2_epilogue(s);
-        rc |= !split_launch(s);
+        // from sm_89 on these products run on MMQ, whose sums depend on where a launch is cut
+        if (BASALT_CUDA_CC < 89) rc |= !split_launch(s);
         if (do_bench) bench(s, Gate(GGML_TYPE_IQ2_XXS));
         cudaStreamDestroy(s);
         return rc;

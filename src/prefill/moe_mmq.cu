@@ -324,7 +324,8 @@ void Context::run(const Product& p, void* stream) {
         mxfp8::run(m, stream);
         return;
     }
-    if (p.type == GGML_TYPE_MXFP4 && mxfp4_fits(p)) {
+    // from sm_89 on only the squared ReLU epilogue comes here: MMQ's tiles are faster on sm_89 (later ones not measured)
+    if (p.type == GGML_TYPE_MXFP4 && (BASALT_CUDA_CC < 89 || p.relu2_q8) && mxfp4_fits(p)) {
         mxfp4_run(p, stream);
         return ck(cudaGetLastError(), "mxfp4 experts");
     }
