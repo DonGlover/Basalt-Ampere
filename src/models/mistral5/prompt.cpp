@@ -1063,6 +1063,7 @@ void PromptPath::int8_experts(int l, const float* lat, const int32_t* ids, int r
         mmq_->run(up, st);
         mmq::Product dn = up;
         dn.relu2_q8 = nullptr;
+        dn.colmajor_w4 = m_.tier() && m_.tier()->sparse_down();
         dn.w_rows = LT;
         dn.w_cols = F;
         dn.w_ptrs = dn_ptrs_ + (size_t) l * NE;
