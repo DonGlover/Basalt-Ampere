@@ -434,13 +434,27 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
         )"""
     });
 
-    // the rules of the partial conversion (here "root-0") must not leak into the grammar
     test({
         SUCCESS,
-        "regexp with unsupported shorthand",
+        "regexp with shorthand escapes",
         R"""({
             "type": "string",
             "pattern": "^[0-9]{3}\\w$"
+        })""",
+        R"""(
+            root ::= "\"" (root-1{3,3} [A-Za-z0-9_]) "\""
+            root-1 ::= [0-9]
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    // Rules from a partial conversion must not leak when a later escape is unsupported.
+    test({
+        SUCCESS,
+        "regexp with unsupported escape after a quantified class",
+        R"""({
+            "type": "string",
+            "pattern": "^[0-9]{3}\\p{L}$"
         })""",
         R"""(
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})

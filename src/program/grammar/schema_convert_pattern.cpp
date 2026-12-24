@@ -3,6 +3,21 @@
 
 namespace basalt::program::grammar {
 
+namespace {
+
+// Regex shorthand escapes are not GBNF escapes: expand them to character classes instead of copying the backslash.
+bool regex_shorthand(char c, std::string& body, bool& negated) {
+    negated = c == 'D' || c == 'W' || c == 'S';
+    switch (c) {
+        case 'd': case 'D': body = "0-9"; return true;
+        case 'w': case 'W': body = "A-Za-z0-9_"; return true;
+        case 's': case 'S': body = " \\t\\r\\n\\x0B\\x0C"; return true;
+        default: return false;
+    }
+}
+
+}  // namespace
+
 std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name) {
     if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
         throw unsupported_pattern("not anchored with '^' and '$'");
@@ -108,24 +123,70 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 throw unsupported_pattern("anchor inside the pattern");
             } else if (c == '[') {
                 std::string square_brackets = std::string(1, c);
+                std::string positive_body;
+                std::vector<std::string> negated_shorthands;
+                bool has_shorthand = false;
+                bool negated_class = false;
+                size_t item_count = 0;
                 i++;
+                if (i < length && sub_pattern[i] == '^') {
+                    negated_class = true;
+                    square_brackets += '^';
+                    i++;
+                }
                 while (i < length && sub_pattern[i] != ']') {
+                    ++item_count;
                     if (sub_pattern[i] == '\\') {
+                        std::string body;
+                        bool shorthand_negated = false;
+                        if (i + 1 < length && regex_shorthand(sub_pattern[i + 1], body, shorthand_negated)) {
+                            has_shorthand = true;
+                            if (shorthand_negated) negated_shorthands.push_back(body);
+                            else positive_body += body;
+                            i += 2;
+                            continue;
+                        }
                         auto escape_length = gbnf_escape_length(sub_pattern, i);
                         if (escape_length == 0) {
                             throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2));
                         }
                         square_brackets += sub_pattern.substr(i, escape_length);
+                        positive_body += sub_pattern.substr(i, escape_length);
                         i += escape_length;
                     } else {
-                        square_brackets += gbnf_escape_ctl(std::string(1, sub_pattern[i]));
+                        std::string escaped = gbnf_escape_ctl(std::string(1, sub_pattern[i]));
+                        square_brackets += escaped;
+                        // A caret is only special at the start of a GBNF class. Keep the legacy spelling for
+                        // classes without shorthands, but escape it when a new class body is being assembled.
+                        positive_body += !positive_body.empty() || sub_pattern[i] != '^' ? escaped : "\\x5e";
                         i++;
                     }
                 }
                 if (i >= length) throw invalid_pattern("unterminated character class");
-                square_brackets += ']';
                 i++;
-                seq.emplace_back(square_brackets, false);
+
+                std::string class_rule;
+                if (!has_shorthand) {
+                    class_rule = square_brackets + ']';
+                } else if (negated_class && !negated_shorthands.empty()) {
+                    // With one negated shorthand, complementing the class simply removes its negation. A compound
+                    // negated class would require an intersection of complements, which GBNF classes cannot express.
+                    if (item_count == 1 && negated_shorthands.size() == 1 && positive_body.empty()) {
+                        class_rule = '[' + negated_shorthands.front() + ']';
+                    } else {
+                        throw unsupported_pattern("unsupported negated shorthand in character class");
+                    }
+                } else if (negated_shorthands.empty()) {
+                    class_rule = '[' + std::string(negated_class ? "^" : "") + positive_body + ']';
+                } else {
+                    // A positive regex class is a union. Keep explicit/positive shorthand items in one class and
+                    // emit each negated shorthand as its own alternative.
+                    std::vector<std::string> alternatives;
+                    if (!positive_body.empty()) alternatives.push_back('[' + positive_body + ']');
+                    for (const auto& body : negated_shorthands) alternatives.push_back("[^" + body + ']');
+                    class_rule = alternatives.size() == 1 ? alternatives.front() : "(" + join(alternatives, " | ") + ")";
+                }
+                seq.emplace_back(class_rule, false);
                 last_quantified = false;
             } else if (c == '|') {
                 seq.emplace_back("|", false);
@@ -194,10 +255,17 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 // Emit one complete atom (escape, quote, or UTF-8 code point) per entry so any following
                 // quantifier binds only to it; join_seq() merges consecutive unquantified literals.
                 std::string atom;
+                bool atom_is_literal = true;
                 if (c == '\\') {
                     if (i == length - 1) throw invalid_pattern("trailing backslash");
                     char next = sub_pattern[i + 1];
-                    if (escaped_in_regexps_but_not_in_literals(next)) {
+                    std::string body;
+                    bool shorthand_negated = false;
+                    if (regex_shorthand(next, body, shorthand_negated)) {
+                        atom = '[' + std::string(shorthand_negated ? "^" : "") + body + ']';
+                        atom_is_literal = false;
+                        i += 2;
+                    } else if (escaped_in_regexps_but_not_in_literals(next)) {
                         atom += next;
                         i += 2;
                     } else {
@@ -230,7 +298,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                     atom = clen == 1 ? gbnf_escape_ctl(std::string(1, c)) : sub_pattern.substr(i, clen);
                     i += clen;
                 }
-                seq.emplace_back(std::move(atom), true);
+                seq.emplace_back(std::move(atom), atom_is_literal);
                 last_quantified = false;
             }
         }

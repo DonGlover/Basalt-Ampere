@@ -30,6 +30,45 @@ static void test_scalars() {
     CHECK(u && ok(u, "\"123e4567-e89b-12d3-a456-426614174000\"") && !pre(u, "\"123g"));
 }
 
+static void test_pattern_shorthands() {
+    auto d = build(R"({"type":"string","pattern":"^\\d+$"})");
+    CHECK(d && ok(d, "\"123\"") && !ok(d, "\"abc\""));
+    auto nd = build(R"({"type":"string","pattern":"^\\D+$"})");
+    CHECK(nd && ok(nd, "\"abc\"") && !ok(nd, "\"123\""));
+
+    auto w = build(R"({"type":"string","pattern":"^\\w+$"})");
+    CHECK(w && ok(w, "\"Az_09\"") && !ok(w, "\"a-b\""));
+    auto nw = build(R"({"type":"string","pattern":"^\\W+$"})");
+    CHECK(nw && ok(nw, "\"!\"") && !ok(nw, "\"a\""));
+
+    auto s = build(R"({"type":"string","pattern":"^\\s+$"})");
+    CHECK(s && ok(s, "\" \"") && !ok(s, "\"a\""));
+    auto ns = build(R"({"type":"string","pattern":"^\\S+$"})");
+    CHECK(ns && ok(ns, "\"a\"") && !ok(ns, "\" \""));
+
+    // Shorthands also expand when they occur in a regex character class.
+    auto class_d = build(R"({"type":"string","pattern":"^[\\d_]+$"})");
+    CHECK(class_d && ok(class_d, "\"9_\"") && !ok(class_d, "\"a\""));
+    auto class_nd = build(R"({"type":"string","pattern":"^[\\D]+$"})");
+    CHECK(class_nd && ok(class_nd, "\"a\"") && !ok(class_nd, "\"9\""));
+    auto class_not_nd = build(R"({"type":"string","pattern":"^[^\\D]+$"})");
+    CHECK(class_not_nd && ok(class_not_nd, "\"9\"") && !ok(class_not_nd, "\"a\""));
+    auto class_w = build(R"({"type":"string","pattern":"^[\\w]+$"})");
+    CHECK(class_w && ok(class_w, "\"Az_09\"") && !ok(class_w, "\"!\""));
+    auto class_nw = build(R"({"type":"string","pattern":"^[\\W]+$"})");
+    CHECK(class_nw && ok(class_nw, "\"!\"") && !ok(class_nw, "\"a\""));
+    auto class_s = build(R"({"type":"string","pattern":"^[\\s]+$"})");
+    CHECK(class_s && ok(class_s, "\" \"") && !ok(class_s, "\"a\""));
+    auto class_ns = build(R"({"type":"string","pattern":"^[\\S]+$"})");
+    CHECK(class_ns && ok(class_ns, "\"a\"") && !ok(class_ns, "\" \""));
+    auto class_not_w = build(R"({"type":"string","pattern":"^[^\\W]+$"})");
+    CHECK(class_not_w && ok(class_not_w, "\"a\"") && !ok(class_not_w, "\"!\""));
+    auto class_not_s = build(R"({"type":"string","pattern":"^[^\\S]+$"})");
+    CHECK(class_not_s && ok(class_not_s, "\" \"") && !ok(class_not_s, "\"a\""));
+    auto class_any = build(R"({"type":"string","pattern":"^[\\s\\S]+$"})");
+    CHECK(class_any && ok(class_any, "\"a b\"") && !ok(class_any, "\"\""));
+}
+
 static void test_enum_const() {
     auto e = build(R"({"enum":["red","green",3,null,true]})");
     CHECK(e && ok(e, "\"red\"") && ok(e, "3") && ok(e, "null") && ok(e, "true") && !pre(e, "\"blue") && !pre(e, "4"));
@@ -956,6 +995,7 @@ int run_grammar_schema_test() {
     test_json_args();
     test_request();
     test_scalars();
+    test_pattern_shorthands();
     test_enum_const();
     test_object();
     test_array_nested();
