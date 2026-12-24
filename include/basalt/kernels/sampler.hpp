@@ -159,17 +159,24 @@ size_t sampler_wide_bytes(int n_vocab);
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
 
 // The draft head's tail in one launch (MTP_FUSE_TOP): sample_greedy_cluster's pick, its probability summed as
-// row_top_prob sums it (verify_kernels.hpp), then map_ids through `map` (nullptr: none).  Bitwise those three calls;
+// row_top_prob sums it, then map_ids through `map` (nullptr: none).  Bitwise those three calls;
 // false (nothing launched) where sample_greedy_cluster cannot run.  Device pointers; capturable.
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream);
 
 // The pick's softmax probability, one float per row (the sum as sample_greedy_top_prob's kernel sums it): the
-// non-cluster half of sample_greedy_top_prob, for devices without thread-block clusters.
+// non-cluster half of sample_greedy_top_prob, for devices without thread-block clusters.  The sample_* names keep the
+// fork's 256-thread implementation separate from the verify/upstream 1024-thread implementation.
 void sample_row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream);
 
 // ids[i] = table[ids[i]] for i < n: the draft map's remap of a pick, as sample_greedy_top_prob applies it.
 void sample_map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
+
+// Upstream's verify-side entry points, implemented by the 64/1024-thread kernels in sampler_greedy.cuh.
+// ids[t] = table[ids[t]] for n entries (a subset index back to a token id).
+void map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
+// probs[t] = softmax(logits[t])[ids[t]] for n_rows rows of n_vocab (the probability of each row's argmax).
+void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream);
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
