@@ -69,6 +69,52 @@ static void test_pattern_shorthands() {
     CHECK(class_any && ok(class_any, "\"a b\"") && !ok(class_any, "\"\""));
 }
 
+static void test_pattern_shorthand_json_encoding() {
+    auto raw = [](const std::string& bytes) { return "\"" + bytes + "\""; };
+
+    // A hyphen next to a shorthand is a literal, not a range endpoint.
+    auto dash_word = build(R"({"type":"string","pattern":"^[\\w-.]+$"})");
+    CHECK(dash_word && ok(dash_word, "\"foo-bar.txt\"") && ok(dash_word, "\"a_b\"") && !ok(dash_word, "\"a b\""));
+    auto sign_digit = build(R"({"type":"string","pattern":"^[+-\\d]+$"})");
+    CHECK(sign_digit && ok(sign_digit, "\"+\"") && ok(sign_digit, "\"-\"") && ok(sign_digit, "\"5\"") &&
+          !ok(sign_digit, "\",\"") && !ok(sign_digit, "\"/\"") && !ok(sign_digit, "\"a\""));
+
+    // Pattern atoms match the JSON encoding of one decoded character, including Unicode escapes.
+    auto s = build(R"({"type":"string","pattern":"^\\s+$"})");
+    CHECK(s && ok(s, "\"\\t\\n\"") && ok(s, "\"\\u0009\"") && ok(s, "\"\\u00a0\"") &&
+          ok(s, "\"\\u2028\"") && !ok(s, raw("\t")) && !ok(s, raw("\n")) && !ok(s, "\"a\""));
+    auto ns = build(R"({"type":"string","pattern":"^\\S+$"})");
+    CHECK(ns && ok(ns, "\"a\"") && !ok(ns, "\"\\t\"") && !ok(ns, "\"\\u00a0\"") &&
+          !ok(ns, raw("\t")) && !ok(ns, raw("\n")));
+
+    // Negated shorthands accept escaped JSON specials, but never raw quotes, backslashes or controls.
+    auto nd = build(R"({"type":"string","pattern":"^\\D+$"})");
+    CHECK(nd && ok(nd, "\"abc\"") && ok(nd, "\"\\\"\"") && ok(nd, "\"\\\\\"") && ok(nd, "\"\\n\"") &&
+          !ok(nd, "\"123\"") && !ok(nd, raw("\"")) && !ok(nd, raw("\\")) && !ok(nd, raw("\n")));
+    auto class_nd = build(R"({"type":"string","pattern":"^[\\D]+$"})");
+    CHECK(class_nd && ok(class_nd, "\"\\\"\"") && ok(class_nd, "\"\\\\\"") &&
+          !ok(class_nd, raw("\"")) && !ok(class_nd, raw("\\")) && !ok(class_nd, raw("\n")));
+    auto class_not_nd = build(R"({"type":"string","pattern":"^[^\\D]+$"})");
+    CHECK(class_not_nd && ok(class_not_nd, "\"1\"") && ok(class_not_nd, "\"\\u0031\"") &&
+          !ok(class_not_nd, "\"a\"") && !ok(class_not_nd, raw("\"")));
+    auto class_ns = build(R"({"type":"string","pattern":"^[\\S]+$"})");
+    CHECK(class_ns && ok(class_ns, "\"\\\"\"") && !ok(class_ns, "\"\\u00a0\"") && !ok(class_ns, raw("\t")));
+    auto class_not_s = build(R"({"type":"string","pattern":"^[^\\S]+$"})");
+    CHECK(class_not_s && ok(class_not_s, "\"\\u00a0\"") && !ok(class_not_s, "\"a\""));
+
+    // Set algebra also covers compound classes that cannot be represented by one GBNF class.
+    auto union_nd = build(R"({"type":"string","pattern":"^[\\D_]+$"})");
+    CHECK(union_nd && ok(union_nd, "\"a_\"") && !ok(union_nd, "\"1\""));
+    auto not_union_nd = build(R"({"type":"string","pattern":"^[^\\D_]+$"})");
+    CHECK(not_union_nd && ok(not_union_nd, "\"1\"") && !ok(not_union_nd, "\"a\"") && !ok(not_union_nd, "\"_\""));
+
+    // The complement of a universal class is the empty language, not an invalid empty GBNF class.
+    auto none = build(R"({"type":"string","pattern":"^[^\\s\\S]+$"})");
+    auto none_star = build(R"({"type":"string","pattern":"^[^\\s\\S]*$"})");
+    CHECK(none && !ok(none, "\"a\""));
+    CHECK(none_star && ok(none_star, "\"\"") && !ok(none_star, "\"a\""));
+}
+
 static void test_enum_const() {
     auto e = build(R"({"enum":["red","green",3,null,true]})");
     CHECK(e && ok(e, "\"red\"") && ok(e, "3") && ok(e, "null") && ok(e, "true") && !pre(e, "\"blue") && !pre(e, "4"));
@@ -996,6 +1042,7 @@ int run_grammar_schema_test() {
     test_request();
     test_scalars();
     test_pattern_shorthands();
+    test_pattern_shorthand_json_encoding();
     test_enum_const();
     test_object();
     test_array_nested();
