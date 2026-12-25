@@ -1,10 +1,4 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/basalt-ampere-lockup-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/basalt-ampere-lockup-light.svg">
-    <img src="assets/basalt-ampere-lockup-light.svg" alt="Basalt-Ampere (sm_86 / sm_80)" width="480">
-  </picture>
-</p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-ampere-lockup-dark.png"><img src="assets/basalt-ampere-lockup-light.png" alt="Basalt-Ampere (sm_86 / sm_80)" width="520"></picture></p>
 
 **Basalt-Ampere** is the community NVIDIA Ampere (`sm_86` — RTX 3090, RTX 3080, RTX A4000/A6000, etc., and `sm_80` — A100 / A30) fork of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`main`, synced through `v0.11.0-ada.1`), built on upstream [Basalt](https://github.com/jesdga95/basalt). It is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5** — every model family builds cleanly under `-DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=all` (and `-DCMAKE_CUDA_ARCHITECTURES=80` for A100/A30). It runs on an NVIDIA Ampere (`sm_86`/`sm_80`) or Ada Lovelace GPU (`sm_89`, RTX 40-series) on Linux and Windows x64, with what does not fit in VRAM (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs.
 
@@ -16,13 +10,7 @@ Ampere (`sm_86`) issues and benchmarks: [dunkman/Basalt-Ampere Issues](https://g
 
 ## RTX 3090 (24 GB, `sm_86`) Benchmarks: `llama.cpp` vs. Basalt-Ampere
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/ampere-bench-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/ampere-bench-light.svg">
-    <img src="assets/ampere-bench-light.svg" alt="RTX 3090 Qwen4-35B-A3B Benchmarks: llama.cpp vs Basalt-Ampere" width="760">
-  </picture>
-</p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/ampere-bench-dark.png"><img src="assets/ampere-bench-light.png" alt="RTX 3090 Qwen4-35B-A3B Benchmarks: llama.cpp vs Basalt-Ampere" width="760"></picture></p>
 
 Measured standalone on a single NVIDIA RTX 3090 (24 GB) running **Qwen4-35B-A3B** (65K context, `--vision dynamic` enabled on Basalt-Ampere; `llama.cpp` ran without mmproj loaded):
 

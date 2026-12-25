@@ -23,7 +23,7 @@
   <!-- Wordmark -->
   <text x="192" y="102" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="84" font-weight="800" letter-spacing="-2.5" fill="#161B22">Basalt-Ampere</text>
   <!-- Architecture badge -->
-  <rect x="196" y="122" width="332" height="32" rx="16" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2"/>
+  <rect x="196" y="122" width="268" height="32" rx="16" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2"/>
   <circle cx="216" cy="138" r="5" fill="url(#ampereAccent)"/>
   <text x="230" y="143" font-family="'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" letter-spacing="0.6" fill="#57606A">NVIDIA AMPERE · <tspan fill="#161B22">sm_86 / sm_80</tspan></text>
 </svg>
