@@ -4,7 +4,7 @@
 
 Thanks to **Sudoeste** for suggesting publishing standalone `sm_86` as its own fork!
 
-<p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
+<p align="center"><img src="docs/img/frontend-ampere.gif" alt="Basalt-Ampere v0.11.0 web UI streaming live on RTX 3090" width="760"></p>
 
 Ampere (`sm_86`) issues and benchmarks: [dunkman/Basalt-Ampere Issues](https://github.com/dunkman/Basalt-Ampere/issues) · [Ampere Benchmarks](docs/ampere-benchmarks.md). Ada (`sm_89`) fork: [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). Upstream project: [basaltllm.com](https://basaltllm.com) and [Discord](https://discord.gg/HMakYWw9G6).
 
@@ -22,7 +22,23 @@ Measured standalone on a single NVIDIA RTX 3090 (24 GB) running **Qwen4-35B-A3B*
 | **UD-Q3_K_XL** | **Basalt-Ampere (DFlash 2)** | **162.3 t/s (+6%)** | **253.8 t/s (+34%)** | **5,547 / 6,042 t/s (+57%)** | **235.5 t/s** | **42/50** | **23.6 GB VRAM + 0.9 GB RAM** |
 
 - **Peak coding throughput:** `UD-IQ3_XXS` reaches **301 t/s** on coding prompts with DFlash 2 while staying 100% resident in 24 GB VRAM alongside 65K context and dynamic vision.
-- **More Ampere (`sm_86` / `sm_80`) benchmarks:** See [docs/ampere-benchmarks.md](docs/ampere-benchmarks.md) for Mistral 5 Nano RTX 3090 numbers (16K prefill ~4,483 t/s, 100K/200K warm decode ~127/123 t/s) and community submissions across 3080 / 3090 / A4000 / A6000 / A100 cards.
+
+### `v0.11.0` Multi-Model Benchmarks on Single RTX 3090 (24 GB, `sm_86`)
+
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/ampere-models-dark.png"><img src="assets/ampere-models-light.png" alt="RTX 3090 v0.11.0 Multi-Model Benchmarks" width="760"></picture></p>
+
+Standardized cold runs with `basalt-bench -p 16384 -t conv,struct,prose --seed 1 -- --kv int8` on a single RTX 3090 (400 W, driver `595.112.07`, AVX2 host with 61 GiB RAM):
+
+| Model / Pack | Loaded | 16K Prefill | `conv` Decode | `struct` Decode | `prose` Decode | Accept (`conv` / `struct`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Muse-Glimmer-1.5-30B `NVFP4`** *(DFlash 2, 100% VRAM)* | 16.3 GiB | **1,122 t/s** | **127 t/s** | **649 t/s** | **85 t/s** | 21.1% / 96.8% |
+| **Qwen4-35B-A3B `NVFP4`** *(DFlash 2)* | 23.2 GiB | **4,012 t/s** | **250 t/s** | **512 t/s** | **205 t/s** | 64.6% / 94.2% |
+| **Qwen4-35B-A3B `UD-IQ3_XXS`** *(DFlash 2, 100% VRAM)* | 20.2 GiB | **4,522 t/s** | **256 t/s** | **476 t/s** | **225 t/s** | 66.1% / 95.0% |
+| **Qwen4-35B-A3B `UD-Q3_K_XL`** *(DFlash 2)* | 21.9 GiB | **6,459 t/s** | **254 t/s** | **465 t/s** | **209 t/s** | 66.0% / 95.0% |
+| **Qwen4-35B-A3B `UD-Q4_K_M`** *(DFlash 2, VRAM + RAM)* | 26.3 GiB | **4,132 t/s** | **206 t/s** | **396 t/s** | **187 t/s** | 68.3% / 93.3% |
+| **Mistral 5 Nano `MXFP4`** *(MTP, VRAM + RAM + 5.2 GiB SSD)* | 46.8 GiB | **1,491 t/s** | **49 t/s** | **240 t/s** | **47 t/s** | 50.9% / 95.4% |
+
+- **More Ampere (`sm_86` / `sm_80`) benchmarks:** See [docs/ampere-benchmarks.md](docs/ampere-benchmarks.md) for full run details, Mistral 5 Nano warm-decode/high-RAM numbers, and how to submit runs from 3080 / 3090 / A4000 / A6000 / A100 cards.
 - **Ampere (`sm_86` / `sm_80`) notes & highlights:**
   - Standard GGUF-converted packs (`UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_M`, `Q8_0`, etc.), NVFP4 (`fp4_dense` / `moe_fp4` via FP16 MMA), official NVFP4 `hc_fp8` packs (BF16 materialisation + `e4m3::mma_scaled`), STQ-Trellis (`v8`) packs, FP8 prefill, and `mxfp8` MoE experts are all supported on Ampere.
   - **`v0.11.0-ampere.1` & latest `ampere-sm86` highlights:** synced to upstream `v0.11.0` / `Basalt-Ada v0.11.0-ada.1` with restored Looped-Qwen4 (`--loop` / `--loop-depth`), Muse Glimmer 1.5 NVFP4 & STQ-Trellis support (with `sm_86` shared-memory block sizing), Mistral 5 Nano single-card `sm_86` sparse column-major MXFP4 `W_down` prefill and TP=2 prefill scan fixes, loop-free FP8 E4M3 -> FP16/FP32 conversion below `sm_89` (**+17–19%** Qwen4-35B-A3B NVFP4 decode and **+20–31%** Mistral 5 Nano decode on RTX 3090), standalone **`sm_80` (A100/A30)** source builds, and single-request `--profile` GPU stage reporting for Qwen4 + DFlash 2.
