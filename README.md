@@ -41,7 +41,7 @@ Standardized cold runs with `basalt-bench -p 16384 -t conv,struct,prose --seed 1
 - **More Ampere (`sm_86` / `sm_80`) benchmarks:** See [docs/ampere-benchmarks.md](docs/ampere-benchmarks.md) for full run details, Mistral 5 Nano warm-decode/high-RAM numbers, and how to submit runs from 3080 / 3090 / A4000 / A6000 / A100 cards.
 - **Ampere (`sm_86` / `sm_80`) notes & highlights:**
   - Standard GGUF-converted packs (`UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_M`, `Q8_0`, etc.), NVFP4 (`fp4_dense` / `moe_fp4` via FP16 MMA), official NVFP4 `hc_fp8` packs (BF16 materialisation + `e4m3::mma_scaled`), STQ-Trellis (`v8`) packs, FP8 prefill, and `mxfp8` MoE experts are all supported on Ampere.
-  - **`v0.11.0-ampere.1` & latest `ampere-sm86` highlights:** synced to upstream `v0.11.0` / `Basalt-Ada v0.11.0-ada.1` with restored Looped-Qwen4 (`--loop` / `--loop-depth`), Muse Glimmer 1.5 NVFP4 & STQ-Trellis support (with `sm_86` shared-memory block sizing), Mistral 5 Nano single-card `sm_86` sparse column-major MXFP4 `W_down` prefill and TP=2 prefill scan fixes, loop-free FP8 E4M3 -> FP16/FP32 conversion below `sm_89` (**+17–19%** Qwen4-35B-A3B NVFP4 decode and **+20–31%** Mistral 5 Nano decode on RTX 3090), standalone **`sm_80` (A100/A30)** source builds, and single-request `--profile` GPU stage reporting for Qwen4 + DFlash 2.
+  - **`v0.11.0-ampere.2` highlights:** synced to upstream `v0.11.0` / `Basalt-Ada v0.11.0-ada.1` with restored Looped-Qwen4 (`--loop` / `--loop-depth`), Muse Glimmer 1.5 NVFP4 & STQ-Trellis support (with `sm_86` shared-memory block sizing), Mistral 5 Nano single-card `sm_86` sparse column-major MXFP4 `W_down` prefill and TP=2 prefill scan fixes, 4-slot Qwen4 verify batch GDN crash fix, regex shorthand grammar escapes, `Basalt-Ampere` web UI branding, loop-free FP8 E4M3 -> FP16/FP32 conversion below `sm_89`, standalone **`sm_80` (A100/A30)** source builds, and single-request `--profile` GPU stage reporting for Qwen4 + DFlash 2.
   - Hardware-only FP8/FP4/TMA/cluster fast paths remain gated to Ada/Blackwell (`sm_89+`/`sm_120+`), with fast software/FP16/BF16/int8 tensor-core paths on Ampere.
   - For mixed Ada/Blackwell main GPU + Ampere peer tiers, build with `-DCMAKE_CUDA_ARCHITECTURES=89 -DPEER_AMPERE=ON` (also upstream in `KurrynDev13/Basalt-Ada`).
   - The **`ampere-sm86`** branch is the default branch of this repo; **`main`** stays synced to upstream `KurrynDev13/Basalt-Ada`.
@@ -73,7 +73,7 @@ Either unpack a prebuilt `sm_86` archive (Linux and Windows x64) from a
 [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
 ```sh
-cd basalt-v0.11.0-ampere.1-linux-x64
+cd basalt-v0.11.0-ampere.2-linux-x64
 uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12+ if the machine has none
 ```
 
