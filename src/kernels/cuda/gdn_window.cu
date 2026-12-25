@@ -980,9 +980,23 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
 
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
                            void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates, bool with_norm) {
-    if (n_rows < 1 || max_n < 1 || max_n > kSegMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o || !gates ||
-        !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
-        basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
+    // The refusal names the argument that failed (this is the path the 4-slot verify batch tripped: max_n > kSegMaxT).
+    const char* bad = n_rows < 1                                   ? "n_rows < 1"
+                    : max_n < 1                                    ? "max_n < 1"
+                    : max_n > kSegMaxT                             ? "max_n above kSegMaxT"
+                    : n_tok < 1                                    ? "n_tok < 1"
+                    : n_tok > kDecBatchRows                        ? "n_tok above kDecBatchRows"
+                    : !rows                                        ? "no segment rows"
+                    : !a.o                                         ? "no raw output buffer (a.o)"
+                    : !gates                                       ? "no gates buffer"
+                    : !dec_gdn_rec_supported(a.n_embd)             ? "n_embd has no GDN recurrence"
+                    : a.h_k <= 0                                   ? "h_k <= 0"
+                    : a.h_v % a.h_k != 0                           ? "h_v is not a multiple of h_k"
+                    : a.nk != 0                                    ? "nk is not zero"
+                                                                   : nullptr;
+    if (bad != nullptr) {
+        basalt::log::error("basalt", "dec_gdn_rec_seg_split: %s (n_rows %d, max_n %d, kSegMaxT %d, n_tok %d, kDecBatchRows %d, n_embd %d, h_k %d, h_v %d, nk %d)",
+                           bad, n_rows, max_n, kSegMaxT, n_tok, kDecBatchRows, a.n_embd, a.h_k, a.h_v, a.nk);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -1002,9 +1016,18 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
-    if (n_tok < 1 || (n_tok > kSegMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
-        mapped_heads(a) < 1) {
-        basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
+    // The refusal names the argument that failed: a bare "invalid arguments" cost a full rebuild cycle to place.
+    const char* bad = n_tok < 1                                       ? "n_tok < 1"
+                    : (n_tok > kSegMaxT && !wide_dense)               ? "n_tok above kSegMaxT and not the wide 5120 path"
+                    : !dec_gdn_rec_supported(a.n_embd)                ? "n_embd has no GDN recurrence"
+                    : a.h_k <= 0                                      ? "h_k <= 0"
+                    : a.h_v % a.h_k != 0                              ? "h_v is not a multiple of h_k"
+                    : !a.o                                            ? "no raw output buffer (a.o)"
+                    : mapped_heads(a) < 1                             ? "no mapped heads"
+                                                                      : nullptr;
+    if (bad != nullptr) {
+        basalt::log::error("basalt", "dec_gdn_rec_split: %s (n_tok %d, kSegMaxT %d, n_embd %d, h_k %d, h_v %d, o %p)",
+                           bad, n_tok, kSegMaxT, a.n_embd, a.h_k, a.h_v, (void*) a.o);
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
