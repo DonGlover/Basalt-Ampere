@@ -408,6 +408,14 @@ target_include_directories(dec_gdn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dec_gdn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dec_gdn_parity COMMAND dec_gdn_parity)
 set_tests_properties(dec_gdn_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the split recall path (dec_gdn_rec_split + dec_gdn_rec_norm) on its own: prefix stability, chain-tree equality and
+# repeatability, all of which hold without the cluster kernel the two parities above compare against, so this runs on
+# cards below sm_90 too (synthetic, GPU, no model)
+add_executable(dec_gdn_split_parity tests/models/qwen4exp/kernels/dec_gdn_split_parity.cpp)
+target_include_directories(dec_gdn_split_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(dec_gdn_split_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME dec_gdn_split_parity COMMAND dec_gdn_split_parity)
+set_tests_properties(dec_gdn_split_parity PROPERTIES SKIP_RETURN_CODE 77)
 # a GDN layer split by key-head group across two cards against the whole layer and a CPU reference (synthetic, GPU,
 # no model; --bench)
 add_executable(gdn_head_split_parity tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp)
